@@ -1,4 +1,6 @@
 import {
+    ACCESS_TERMS,
+    type AccessTerm,
     type ClaytonApi,
     createClaytonApi,
     generateEncryptionSecret,
@@ -70,8 +72,8 @@ async function openTerminalPage(computer: SharedComputer, term: "1h" | "1d" = "1
     return app;
 }
 
-async function openComputerPage() {
-    const started = await runClayton(["start", "--relay", relay.origin], managerDirectory.path);
+async function openComputerPage(term: AccessTerm = "1d") {
+    const started = await runClayton(["start", "--relay", relay.origin, "--term", term], managerDirectory.path);
     expect(started.code).toBe(0);
     const link = new URL(started.stdout.match(/https?:\/\/\S+\/computer\/\S+#\S+/u)?.[0] ?? "");
     const computer = {
@@ -122,6 +124,27 @@ test("Given a sharing dialog, When the person chooses another term, Then only th
     await expect(
         computer.api.joinDevice(computer.computerId, { ticket: ticketOf(second) }, signal()),
     ).resolves.toMatchObject({ deviceId: expect.any(String) });
+});
+
+test("Given a browser with 30-day access, When it shares the computer for seven days, Then the new device receives seven days", async () => {
+    const { computer, user } = await openComputerPage("30d");
+    await user.click(screen.getByRole("button", { name: "Share computer" }));
+    const dialog = await screen.findByRole("dialog", { name: "Share computer" });
+    await within(dialog).findByRole("textbox", { name: "Sharing link" });
+    await user.click(within(dialog).getByRole("radio", { name: "7 days" }));
+    await within(dialog).findByText(/The previous link no longer works/u);
+
+    const url = within(dialog).getByRole("textbox", { name: "Sharing link" }).getAttribute("value") ?? "";
+    const grant = parseSharingGrant(new URL(url).hash);
+    const joined = await computer.api.joinDevice(computer.computerId, { ticket: grant?.ticket ?? "" }, signal());
+    const devices = await computer.api.listDevices(computer.computerId, joined.deviceCredential, signal());
+    const device = devices.find(({ current }) => current);
+    if (device === undefined) {
+        throw new Error("The relay did not list the newly joined device.");
+    }
+    // The invitation can only be redeemed within ten minutes of issuance.
+    const accessDays = Math.ceil((joined.accessExpiresAt - device.joinedAt) / (ACCESS_TERMS["1d"] * 1000));
+    expect(accessDays).toBe(7);
 });
 
 test("Given another device with access, When the person disconnects it from Devices, Then it loses access", async () => {

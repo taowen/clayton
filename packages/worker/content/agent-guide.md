@@ -30,13 +30,10 @@ directory so `import ... from "./clayton-agent.mjs"` finds it.
 For a `/computer/…` link, redeem the full URL once with `joinComputer` and immediately save the returned device access.
 Choose an access file for this computer in your private helper directory outside the project. On Windows, use a
 directory under your user profile with permissions restricted to your account.
-Pass the link through standard input to your pairing script so it stays out of command-line arguments.
 
 ```js
-import { readFileSync } from "node:fs";
 import { joinComputer, saveComputerAccess } from "./clayton-agent.mjs";
 
-const link = readFileSync(0, "utf8");
 const access = await joinComputer({ link, label: "My agent" });
 await saveComputerAccess("./computer-access.json", access);
 ```
@@ -63,9 +60,8 @@ if (profile) {
 }
 ```
 
-Keep the computer connection open while working. Closing a view leaves its program running, and a computer holds at
-most 16 terminals: reopen yours from `computer.list()`, and end one you created with `await computer.endTerminal(id)`.
-`profiles` and `terminals` hold entries with an `id` for API calls and a `label` for display.
+Keep the computer connection open while working. Closing a view leaves its program running. A computer holds 16
+terminals: end yours with `await computer.endTerminal(id)`.
 `openComputer` reconnects after drops and renews views while the device has access. Use `access.accessExpiresAt` to check when access
 ends. Ask for a new invitation if you have no usable saved access, or if the relay reports that access expired or
 was revoked. Check `computer.list()` before retrying `createTerminal`.
@@ -167,9 +163,10 @@ the computer has ended, calls fail with `access_ended`.
 ## Run scripts
 
 `terminal.run()` runs a script in a child of the terminal's shell, encoded so it needs no quoting, and returns
-`{ exitCode, output }` with all output and errors. Use `language: "powershell"` in Windows PowerShell, PowerShell 7
-and Command Prompt terminals. Use `"sh"` in sh, bash and zsh. If a script fails with `script_too_long`, upload it and
-run the file.
+`{ exitCode, output }` with all output and errors. Use `language: "powershell"` in PowerShell and Command Prompt
+terminals, `"sh"` in sh, bash and zsh. A long script fails with `script_too_long`: upload it and run the file.
+An `ADB · …` profile is a phone shell, not for `run()`: type with `interact`, then fetch files, such as `screencap -p`
+or `uiautomator dump` output, via its `android` file target.
 
 ```js
 const { exitCode, output } = await terminal.run({ language: "sh", script: `grep -c "it's" notes.txt` });
@@ -220,10 +217,9 @@ and says `truncated`. `files_unsupported` means the computer runs a Clayton too 
 
 ### Transfer files to Windows, WSL, or Android
 
-After `openComputer`, inspect `computer.list().fileTargets`. Pass the `target` from the matching entry to
-`computer.uploadFile()` or `computer.downloadFile()`. Each entry has a label and a target with a `kind`. Native
-computers use `windows`, `linux`, or `macos`. A `wsl` target identifies a distribution, and an `android` target
-identifies an authorized ADB device. Match the label and device serial when several devices are present.
+After `openComputer`, inspect `computer.list().fileTargets`. Pass the `target` of the matching entry to
+`computer.uploadFile()` or `computer.downloadFile()`: its `kind` is `windows`, `linux`, `macos`, `wsl` (one
+distribution) or `android` (one authorized ADB device). Match the label and serial.
 
 ```js
 const { fileTargets } = computer.list();

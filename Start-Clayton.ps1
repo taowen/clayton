@@ -20,7 +20,7 @@ $stopLocalHost = $false
 $previousStateDirectory = $env:CLAYTON_STATE_DIRECTORY
 try {
     if ($Production) {
-        node .\packages\cli\dist\cli.js start --relay https://clayton.connect-screen.com --term 1h
+        node .\packages\cli\dist\cli.js start --relay https://clayton.connect-screen.com
         exit $LASTEXITCODE
     }
 
@@ -41,7 +41,7 @@ try {
             throw 'Start the local manual test environment with .\Start-Clayton.ps1 first.'
         }
         Set-Location -LiteralPath $workspace
-        & $node $cli start --relay $relay --term 1h
+        & $node $cli start --relay $relay
         exit $LASTEXITCODE
     }
 
@@ -90,7 +90,7 @@ try {
 
     # The CLI may start a host even if opening browser access subsequently fails.
     $stopLocalHost = $true
-    & $node $cli start --relay $relay --term 1h
+    & $node $cli start --relay $relay
     if ($LASTEXITCODE -ne 0) {
         throw "Clayton could not start browser terminal management (exit $LASTEXITCODE)."
     }

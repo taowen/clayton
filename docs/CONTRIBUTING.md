@@ -40,7 +40,9 @@ On Windows, start the browser application, Worker and CLI host for manual testin
 
 Open the printed computer link and choose **New terminal**. See [the manual browser checklist](TESTING.md#manual-browser-testing-on-windows)
 for what to check with the sample workspace. Press Ctrl+C in PowerShell to stop the local stack. Use `-Production` to
-request a link from the existing production relay with the built CLI.
+request a pairing link from the existing production relay with the built CLI. The launcher uses the CLI's default
+pairing term. Choose the recipient's term in **Share computer**. The relay caps it at the sharing device's own
+expiration. To test longer recipient terms, pair the browser using an explicit longer term with `clayton start`.
 
 To run the browser application and Worker on their own, start Vite. The Worker and its Durable Object run in a local
 `workerd` without Cloudflare credentials:
