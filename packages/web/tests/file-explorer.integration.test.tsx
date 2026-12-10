@@ -1,7 +1,10 @@
+import { execFile } from "node:child_process";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import {
     type LocalRelay,
+    runClayton,
     startLocalRelay,
     startSharedTerminal,
     temporaryStateDirectory,
@@ -96,3 +99,70 @@ test("Given an open file explorer, When a person presses Escape, Then focus retu
         expect(document.activeElement).toBe(screen.getByRole("button", { name: "Files" }));
     });
 });
+
+const deviceFiles = [
+    { kind: "wsl", name: process.env["CLAYTON_TEST_WSL_DISTRIBUTION"], folder: "/tmp", option: /^WSL · .+ Files$/u },
+    {
+        kind: "android",
+        name: process.env["CLAYTON_TEST_ANDROID_SERIAL"],
+        folder: "/sdcard/Download",
+        option: /^Android · .+ Files$/u,
+    },
+] as const;
+const runDevice = promisify(execFile);
+
+for (const { kind, name, folder, option } of deviceFiles) {
+    if (name === undefined) {
+        continue;
+    }
+    test(`Given a computer with an available ${kind} filesystem, When a person switches Files panes, Then they can upload and find a file in the selected device`, async () => {
+        await using state = await temporaryStateDirectory();
+        const testFolder = `${folder}/clayton-browser-${crypto.randomUUID()}`;
+        const filename = "test.txt";
+        const path = `${testFolder}/${filename}`;
+        const device = (...args: readonly string[]) =>
+            kind === "wsl"
+                ? runDevice("wsl.exe", ["--distribution", name, "--exec", ...args], { timeout: 30_000 })
+                : runDevice("adb", ["-s", name, "shell", "-T", ...args], { timeout: 30_000 });
+        await device("mkdir", testFolder);
+        try {
+            const started = await runClayton(["start", "--relay", relay.origin], state.path);
+            expect(started.code).toBe(0);
+            const manager = new URL(started.stdout.match(/https?:\/\/\S+\/computer\/\S+#\S+/u)?.[0] ?? "");
+            const { user } = renderApplication(manager.href);
+            const pane = within(await screen.findByRole("region", { name: "Second pane" }));
+            const picker = pane.getByRole("combobox", { name: "Second pane" });
+            const native = within(picker).getByRole("option", {
+                name: /^(Windows|Linux|macOS) Files$/u,
+                selected: true,
+            });
+            const target = within(picker)
+                .getAllByRole("option", { name: option })
+                .find((entry) => entry.textContent?.includes(name));
+            if (target === undefined) {
+                throw new Error("The selected device does not have its own Files entry");
+            }
+            await user.selectOptions(picker, target);
+            const location = await pane.findByRole("textbox", { name: "Folder path" });
+            await user.clear(location);
+            await user.type(location, testFolder);
+            await user.click(pane.getByRole("button", { name: "Go" }));
+            await user.upload(await pane.findByLabelText("Upload files"), new File(["Clayton browser"], filename));
+            await pane.findByText(`Uploaded ${filename}`);
+            expect((await device("cat", path)).stdout).toBe("Clayton browser");
+            await user.click(await pane.findByRole("button", { name: `Download ${filename}` }));
+            await pane.findByText(`Downloaded ${filename}`);
+            await user.selectOptions(picker, native);
+            await pane.findByLabelText("Upload files");
+            expect(pane.queryByRole("button", { name: `Download ${filename}` })).toBeNull();
+        } finally {
+            cleanup();
+            try {
+                await runClayton(["stop"], state.path);
+            } finally {
+                await device("rm", "-f", path);
+                await device("rmdir", testFolder);
+            }
+        }
+    }, 90_000);
+}

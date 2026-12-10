@@ -5,14 +5,18 @@ import {
     type FileHandle,
     link,
     lstat,
+    mkdtemp,
     open,
     opendir,
+    readFile,
     realpath,
     rename,
     rm,
+    rmdir,
     stat,
     unlink,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
     ClaytonError,
@@ -23,11 +27,33 @@ import {
     type FileEntry,
     type FileResult,
     type FileSystemRequest,
+    type FileTarget,
     MAX_FILE_BYTES,
+    TARGET_FILE_REQUEST_TIMEOUT_MILLISECONDS,
 } from "@clayton/client";
 import { readFilePage, searchFiles, watchFile } from "./file-queries.ts";
+import { type FileDestination, listDeviceDirectory, readDeviceFile, writeDeviceFile } from "./file-targets.ts";
 import { selectSqlite } from "./sqlite-query.ts";
 import { createSqliteSnapshot } from "./sqlite-snapshot.ts";
+
+type UploadDestination =
+    | { readonly kind: "native"; readonly path: string }
+    | {
+          readonly kind: "device";
+          readonly target: Extract<FileDestination, { readonly kind: "device" }>;
+          readonly directory: string;
+          readonly name: string;
+          readonly stagingDirectory: string;
+      };
+
+type DownloadSource =
+    | {
+          readonly kind: "file";
+          readonly handle: FileHandle;
+          readonly modified: number;
+          readonly snapshotDirectory: string | null;
+      }
+    | { readonly kind: "device"; readonly bytes: Uint8Array };
 
 type Transfer =
     | { readonly kind: "none" }
@@ -36,7 +62,7 @@ type Transfer =
           readonly id: string;
           readonly handle: FileHandle;
           readonly temporary: string;
-          readonly destination: string;
+          readonly destination: UploadDestination;
           readonly replace: boolean;
           readonly size: number;
           readonly expectedHash: string;
@@ -46,10 +72,8 @@ type Transfer =
     | {
           readonly kind: "download";
           readonly id: string;
-          readonly handle: FileHandle;
+          readonly source: DownloadSource;
           readonly size: number;
-          readonly modified: number;
-          readonly snapshotDirectory: string | null;
           readonly hash: Hash;
           readonly received: number;
       };
@@ -95,12 +119,23 @@ function safeName(name: string) {
 }
 
 /** One authorized viewer owns one transfer. Only complete, verified uploads acquire the requested name. */
-export function createFileSession(cwd: string, onChange?: (event: FileChange) => void) {
+export function createFileSession(
+    cwd: string,
+    onChange?: (event: FileChange) => void,
+    resolveTarget?: (target: FileTarget) => FileDestination,
+) {
     let transfer: Transfer = { kind: "none" };
     let expiry: ReturnType<typeof setTimeout> | null = null;
     const lifetime = new AbortController();
     let tail: Promise<unknown> = Promise.resolve();
     let queued = 0;
+    let activeDeviceOperation: { readonly id: string; readonly controller: AbortController } | null = null;
+    const destinationFor = (target: FileTarget): FileDestination => {
+        if (resolveTarget === undefined) {
+            throw new ClaytonError("file_target_unavailable", "Choose a file target from the computer workspace.");
+        }
+        return resolveTarget(target);
+    };
     const watchers = new Map<string, () => void>();
     const stopWatching = (id: string) => {
         const watcher = watchers.get(id);
@@ -117,17 +152,29 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
         if (previous.kind === "none") {
             return;
         }
-        try {
-            await previous.handle.close();
-        } finally {
-            if (previous.kind === "upload") {
-                await unlink(previous.temporary).catch((cause: unknown) => {
-                    if (typeof cause !== "object" || cause === null || Reflect.get(cause, "code") !== "ENOENT") {
-                        throw cause;
+        if (previous.kind === "upload") {
+            try {
+                await previous.handle.close();
+            } finally {
+                try {
+                    await unlink(previous.temporary).catch((cause: unknown) => {
+                        if (typeof cause !== "object" || cause === null || Reflect.get(cause, "code") !== "ENOENT") {
+                            throw cause;
+                        }
+                    });
+                } finally {
+                    if (previous.destination.kind === "device") {
+                        await rmdir(previous.destination.stagingDirectory);
                     }
-                });
-            } else if (previous.snapshotDirectory !== null) {
-                await rm(previous.snapshotDirectory, { recursive: true, force: true });
+                }
+            }
+        } else if (previous.source.kind === "file") {
+            try {
+                await previous.source.handle.close();
+            } finally {
+                if (previous.source.snapshotDirectory !== null) {
+                    await rm(previous.source.snapshotDirectory, { recursive: true, force: true });
+                }
             }
         }
     };
@@ -173,9 +220,15 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
             }
             return { kind: "accepted" };
         }
-        if (request.operation === "list") {
+        if (request.operation === "list" || request.operation === "target-list") {
             if ((request.offset ?? 0) >= 1_000_000) {
                 throw new ClaytonError("folder_too_large", "This folder contains too many entries to browse.");
+            }
+            if (request.operation === "target-list") {
+                const destination = destinationFor(request.target);
+                if (destination.kind === "device") {
+                    return await listDeviceDirectory(destination, request.path, request.offset ?? 0, signal);
+                }
             }
             const path = await realpath(resolve(cwd, request.path || cwd));
             signal.throwIfAborted();
@@ -236,24 +289,48 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
         }
         if (
             request.operation === "upload" ||
+            request.operation === "target-upload" ||
             request.operation === "download" ||
+            request.operation === "target-download" ||
             request.operation === "sqlite-snapshot"
         ) {
             if (transfer.kind !== "none") {
                 throw new ClaytonError("files_busy", "Another file transfer is still running.");
             }
-            if (request.operation === "upload") {
+            const selected = "target" in request ? destinationFor(request.target) : { kind: "native" as const };
+            if (request.operation === "upload" || request.operation === "target-upload") {
                 safeName(request.name);
-                const directory = await realpath(resolve(cwd, request.directory || cwd));
-                signal.throwIfAborted();
+                const directory =
+                    selected.kind === "native"
+                        ? await realpath(resolve(cwd, request.directory || cwd))
+                        : await mkdtemp(join(tmpdir(), "clayton-upload-"));
+                const destination: UploadDestination =
+                    selected.kind === "native"
+                        ? { kind: "native", path: join(directory, request.name) }
+                        : {
+                              kind: "device",
+                              target: selected,
+                              directory: request.directory,
+                              name: request.name,
+                              stagingDirectory: directory,
+                          };
                 const temporary = join(directory, `.clayton-upload-${request.id}.part`);
-                const handle = await open(temporary, "wx", 0o600);
+                let handle: FileHandle;
+                try {
+                    signal.throwIfAborted();
+                    handle = await open(temporary, "wx", 0o600);
+                } catch (cause) {
+                    if (destination.kind === "device") {
+                        await rmdir(destination.stagingDirectory);
+                    }
+                    throw cause;
+                }
                 transfer = {
                     kind: "upload",
                     id: request.id,
                     handle,
                     temporary,
-                    destination: join(directory, request.name),
+                    destination,
                     replace: request.replace === true,
                     size: request.size,
                     expectedHash: request.hash,
@@ -263,6 +340,20 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
                 startExpiry();
                 signal.throwIfAborted();
                 return { kind: "accepted" };
+            }
+            if (selected.kind === "device") {
+                const bytes = await readDeviceFile(selected, request.path, signal);
+                transfer = {
+                    kind: "download",
+                    id: request.id,
+                    source: { kind: "device", bytes },
+                    size: bytes.byteLength,
+                    hash: createHash("sha256"),
+                    received: 0,
+                };
+                startExpiry();
+                signal.throwIfAborted();
+                return { kind: "file", name: request.path.split("/").at(-1) ?? "", size: bytes.byteLength };
             }
             const path = await realpath(resolve(cwd, request.path));
             signal.throwIfAborted();
@@ -285,10 +376,13 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
                 transfer = {
                     kind: "download",
                     id: request.id,
-                    handle,
+                    source: {
+                        kind: "file",
+                        handle,
+                        modified: metadata.mtimeMs,
+                        snapshotDirectory: snapshot?.directory ?? null,
+                    },
                     size: metadata.size,
-                    modified: metadata.mtimeMs,
-                    snapshotDirectory: snapshot?.directory ?? null,
                     hash: createHash("sha256"),
                     received: 0,
                 };
@@ -341,13 +435,29 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
                 signal.throwIfAborted();
                 await current.handle.sync();
                 signal.throwIfAborted();
-                if (current.replace) {
-                    await replaceWith(current.temporary, current.destination);
+                let path: string;
+                if (current.destination.kind === "device") {
+                    const bytes = await readFile(current.temporary, { signal });
+                    path = await writeDeviceFile(
+                        current.destination.target,
+                        {
+                            directory: current.destination.directory,
+                            name: current.destination.name,
+                            hash: current.expectedHash,
+                            replace: current.replace,
+                        },
+                        bytes,
+                        signal,
+                    );
                 } else {
-                    // link creates the final name atomically and refuses to replace any existing file or symlink.
-                    await link(current.temporary, current.destination);
+                    path = current.destination.path;
+                    if (current.replace) {
+                        await replaceWith(current.temporary, path);
+                    } else {
+                        // link creates the final name atomically and refuses to replace any existing file or symlink.
+                        await link(current.temporary, path);
+                    }
                 }
-                const path = current.destination;
                 await clean();
                 return { kind: "saved", path };
             }
@@ -355,30 +465,23 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
                 if (current.kind !== "download" || request.offset !== current.received) {
                     throw new ClaytonError("invalid_file_chunk", "The download contained an invalid chunk request.");
                 }
-                const bytes = new Uint8Array(Math.min(FILE_CHUNK_BYTES, current.size - current.received));
-                let bytesRead = 0;
-                while (bytesRead < bytes.length) {
-                    signal.throwIfAborted();
-                    const part = await current.handle.read(
-                        bytes,
-                        bytesRead,
-                        bytes.length - bytesRead,
-                        current.received + bytesRead,
-                    );
-                    if (part.bytesRead === 0) {
-                        throw new ClaytonError("file_changed", "The file changed during download. Try again.");
-                    }
-                    bytesRead += part.bytesRead;
-                }
+                const length = Math.min(FILE_CHUNK_BYTES, current.size - current.received);
+                const { source } = current;
+                const bytes =
+                    source.kind === "device"
+                        ? source.bytes.subarray(current.received, current.received + length)
+                        : await readChunk(source.handle, current.received, length, signal);
                 current.hash.update(bytes);
                 const offset = current.received;
-                const received = current.received + bytesRead;
+                const received = current.received + bytes.byteLength;
                 transfer = { ...current, received };
                 const data = encodeBase64Url(bytes);
                 if (received === current.size) {
-                    const after = await current.handle.stat();
-                    if (after.size !== current.size || after.mtimeMs !== current.modified) {
-                        throw new ClaytonError("file_changed", "The file changed during download. Try again.");
+                    if (source.kind === "file") {
+                        const after = await source.handle.stat();
+                        if (after.size !== current.size || after.mtimeMs !== source.modified) {
+                            throw new ClaytonError("file_changed", "The file changed during download. Try again.");
+                        }
                     }
                     const hash = current.hash.digest("hex");
                     await clean();
@@ -392,6 +495,9 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
     };
     return {
         request: (request: FileSystemRequest): Promise<FileResult> => {
+            if (request.operation === "cancel" && activeDeviceOperation?.id === request.id) {
+                activeDeviceOperation.controller.abort();
+            }
             if (queued >= 4) {
                 return Promise.resolve({
                     kind: "error",
@@ -401,8 +507,25 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
             }
             queued += 1;
             const operation = tail.then(async () => {
+                const controller = new AbortController();
+                if (
+                    request.operation === "target-list" ||
+                    request.operation === "target-download" ||
+                    (request.operation === "commit" &&
+                        transfer.kind === "upload" &&
+                        transfer.destination.kind === "device")
+                ) {
+                    activeDeviceOperation = { id: request.id, controller };
+                }
                 try {
-                    return await execute(request, AbortSignal.any([lifetime.signal, AbortSignal.timeout(20_000)]));
+                    const timeout =
+                        activeDeviceOperation === null || request.operation === "target-list"
+                            ? 20_000
+                            : TARGET_FILE_REQUEST_TIMEOUT_MILLISECONDS;
+                    return await execute(
+                        request,
+                        AbortSignal.any([lifetime.signal, controller.signal, AbortSignal.timeout(timeout)]),
+                    );
                 } catch (cause) {
                     try {
                         if ("id" in request && transfer.kind !== "none" && transfer.id === request.id) {
@@ -419,6 +542,7 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
                     }
                     return failure(cause);
                 } finally {
+                    activeDeviceOperation = null;
                     queued -= 1;
                 }
             });
@@ -434,6 +558,20 @@ export function createFileSession(cwd: string, onChange?: (event: FileChange) =>
             await clean();
         },
     };
+}
+
+async function readChunk(handle: FileHandle, offset: number, length: number, signal: AbortSignal): Promise<Uint8Array> {
+    const bytes = new Uint8Array(length);
+    let total = 0;
+    while (total < length) {
+        signal.throwIfAborted();
+        const part = await handle.read(bytes, total, length - total, offset + total);
+        if (part.bytesRead === 0) {
+            throw new ClaytonError("file_changed", "The file changed during download. Try again.");
+        }
+        total += part.bytesRead;
+    }
+    return bytes;
 }
 
 /**

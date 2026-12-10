@@ -4,6 +4,7 @@ import {
     createChannelCipher,
     FILE_EXPLORER_FEATURE,
     type FileResult,
+    type FileTarget,
     generateEncryptionSecret,
     type HostMessage,
     type HostToRelayFrame,
@@ -17,6 +18,7 @@ import {
 } from "@clayton/client";
 import * as v from "valibot";
 import { createFileSession } from "./file-session.ts";
+import type { FileDestination } from "./file-targets.ts";
 import { jsonScriptCapability, runJsonScript } from "./json-script.ts";
 import { resolveExecutable } from "./resolve-executable.ts";
 import type { ScreenVideoSource } from "./screen-capture.ts";
@@ -26,6 +28,7 @@ import type { TerminalSession, Viewer } from "./terminal-session.ts";
 interface TerminalManagement {
     readonly state: () => ManagementReply;
     readonly request: (request: ManagementRequest, signal: AbortSignal) => Promise<ManagementReply | null>;
+    readonly fileTarget: (target: FileTarget) => FileDestination;
 }
 
 export type SharingEndpoint =
@@ -179,6 +182,7 @@ export function createViewerChannels(
                             : createFileSession(
                                   state.viewer.fileExplorerRoot,
                                   endpoint.kind === "management" ? (event) => send(channel, event) : undefined,
+                                  endpoint.kind === "management" ? endpoint.management.fileTarget : undefined,
                               ),
                     lifetime: new AbortController(),
                     screens:

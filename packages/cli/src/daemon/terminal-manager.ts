@@ -13,6 +13,8 @@ import {
     type ManagementState,
     managementLink,
 } from "@clayton/client";
+import { openAdbTerminal } from "../host/adb-shell.ts";
+import { describeFileTargets, resolveFileTarget } from "../host/file-targets.ts";
 import { jsonScriptCapability } from "../host/json-script.ts";
 import { describeRelayRetry } from "../host/relay-connection.ts";
 import { resolveExecutable } from "../host/resolve-executable.ts";
@@ -68,6 +70,8 @@ export function createTerminalManager(options: {
                 ...terminalsState,
                 fileExplorerRoot: current.cwd,
                 fileHome: homedir(),
+                fileTargets: describeFileTargets(process.platform, current.profiles),
+                fileTargetBrowsing: true,
                 fileWatching: true,
                 sqliteReading: true,
                 sqliteSnapshot: true,
@@ -90,7 +94,7 @@ export function createTerminalManager(options: {
     };
 
     const launch = async (
-        profile: Pick<ShellProfile, "command" | "args" | "label">,
+        profile: ShellProfile | Pick<ShellProfile, "command" | "args" | "label">,
         relayOrigin: string,
         cwd: string,
         env: Readonly<Record<string, string>>,
@@ -113,14 +117,39 @@ export function createTerminalManager(options: {
         for (let suffix = 2; existing.has(label); suffix += 1) {
             label = `${profile.label} (${suffix})`;
         }
-        const terminal = startHostedTerminal({
-            command: profile.command,
-            args: profile.args,
-            relayOrigin,
-            cwd,
-            env,
-            log,
-        });
+        const terminalProcess =
+            "kind" in profile && profile.kind === "android"
+                ? await openAdbTerminal(
+                      profile.serial,
+                      env,
+                      AbortSignal.any([operation, AbortSignal.timeout(5000)]),
+                  ).catch((cause: unknown) => {
+                      operation.throwIfAborted();
+                      if (
+                          cause instanceof ClaytonError &&
+                          (cause.code === "adb_service_unavailable" || cause.code === "adb_server_unsupported")
+                      ) {
+                          return undefined;
+                      }
+                      throw cause;
+                  })
+                : undefined;
+        let terminal: HostedTerminal;
+        try {
+            operation.throwIfAborted();
+            terminal = startHostedTerminal({
+                command: profile.command,
+                args: profile.args,
+                relayOrigin,
+                cwd,
+                env,
+                terminalProcess,
+                log,
+            });
+        } catch (cause) {
+            terminalProcess?.kill();
+            throw cause;
+        }
         const entry = { identity, terminal, label };
         terminals.set(identity.computerId, entry);
         void terminal.exited.then(() => {
@@ -153,7 +182,7 @@ export function createTerminalManager(options: {
         if (current === null) {
             return failure("profile_unavailable");
         }
-        let profile: Pick<ShellProfile, "command" | "args" | "label"> | undefined;
+        let profile: ShellProfile | Pick<ShellProfile, "command" | "args" | "label"> | undefined;
         if (request.action === "create") {
             profile = current.profiles.find((shell) => shell.id === request.profileId);
         } else {
@@ -241,6 +270,7 @@ export function createTerminalManager(options: {
                         log,
                         management: {
                             state,
+                            fileTarget: (target) => resolveFileTarget(target, process.platform, profiles, env),
                             request: async (request, viewer) => {
                                 const operation = AbortSignal.any([viewer, signal]);
                                 const launching = request.action === "create" || request.action === "launch";

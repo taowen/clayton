@@ -39,8 +39,17 @@ export interface TerminalSessionOptions {
     readonly cwd: string;
     readonly env: NodeJS.ProcessEnv;
     readonly size: TerminalSize;
+    readonly terminalProcess?: TerminalProcess | undefined;
     /** Delivers a message to one viewer: a browser or agent channel, or a local terminal attached to the host. */
     readonly send: (channel: string, message: HostMessage) => void;
+}
+
+export interface TerminalProcess {
+    readonly write: (data: string) => void;
+    readonly resize: (columns: number, rows: number) => void;
+    readonly onData: (listener: (data: string) => void) => void;
+    readonly onExit: (listener: (event: { readonly exitCode: number }) => void) => void;
+    readonly kill: () => void;
 }
 
 export interface TerminalSession {
@@ -92,15 +101,17 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
 
     const windows = process.platform === "win32";
     const program = [options.command, ...options.args].join(" ").slice(0, MAX_PROGRAM_LENGTH);
-    const child = pty.spawn(options.command, [...options.args], {
-        // The system ConPTY backend can leave a headless console behind after the shell exits.
-        useConptyDll: windows,
-        name: "xterm-256color",
-        cols: size.cols,
-        rows: size.rows,
-        cwd: options.cwd,
-        env: { ...options.env, CLAYTON: "1" },
-    });
+    const child =
+        options.terminalProcess ??
+        pty.spawn(options.command, [...options.args], {
+            // The system ConPTY backend can leave a headless console behind after the shell exits.
+            useConptyDll: windows,
+            name: "xterm-256color",
+            cols: size.cols,
+            rows: size.rows,
+            cwd: options.cwd,
+            env: { ...options.env, CLAYTON: "1" },
+        });
     const screen = new Terminal({
         cols: size.cols,
         rows: size.rows,
@@ -109,7 +120,9 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
     });
     const serializer = new SerializeAddon();
     screen.loadAddon(serializer);
-    if (windows) {
+    if (options.terminalProcess !== undefined) {
+        child.resize(size.cols, size.rows);
+    } else if (windows) {
         // ConPTY needs cursor-position replies even if no interactive terminal is attached.
         screen.onData((reply) => {
             if (reply.startsWith("\u001b[") && /^\d+;\d+R$/u.test(reply.slice(2))) {

@@ -1,8 +1,10 @@
-import { createHash } from "node:crypto";
-import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, copyFile, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { createClaytonApi } from "@clayton/client";
 import {
     computerIdFromLink,
@@ -49,6 +51,148 @@ afterAll(async () => {
     await relay.close();
     await helperDirectory[Symbol.asyncDispose]();
 });
+
+test("Given a shared computer, When the agent selects its native filesystem, Then it can upload and download a file without opening a terminal", async () => {
+    await using host = await temporaryStateDirectory();
+    await using folder = await temporaryStateDirectory();
+    try {
+        await using computer = await helper.openComputer({ link: (await startComputer(relay.origin, host)).href });
+        const kind = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux";
+        const target = computer.list().fileTargets.find((entry) => entry.target.kind === kind)?.target;
+        if (target === undefined) {
+            throw new Error("Expected a native filesystem target");
+        }
+        const bytes = new Uint8Array([0, 1, 13, 10, 255]);
+        const path = await computer.uploadFile({ target, directory: folder.path, name: "native.bin", bytes });
+        expect(await readFile(path)).toEqual(Buffer.from(bytes));
+        expect((await computer.downloadFile({ target, path })).bytes).toEqual(bytes);
+        await expect(
+            computer.downloadFile({ target: { kind: "wsl", profileId: "missing" }, path }),
+        ).rejects.toMatchObject({
+            code: "file_target_unavailable",
+        });
+        expect(computer.list().terminals).toEqual([]);
+    } finally {
+        await runClayton(["stop"], host.path);
+    }
+});
+
+const selectedDevices = [
+    { kind: "wsl", name: process.env["CLAYTON_TEST_WSL_DISTRIBUTION"], directory: "/tmp" },
+    { kind: "android", name: process.env["CLAYTON_TEST_ANDROID_SERIAL"], directory: "/sdcard/Download" },
+] as const;
+
+for (const device of selectedDevices) {
+    const name = device.name;
+    if (name === undefined) {
+        continue;
+    }
+    test(`Given a shared computer with an authorized ${device.kind} target, When an agent transfers bytes, Then the device file and downloaded file match`, async () => {
+        await using host = await temporaryStateDirectory();
+        const nameOnDisk = `clayton-agent-${randomUUID()}.bin`;
+        const path = `${device.directory}/${nameOnDisk}`;
+        const runDevice = (command: string) =>
+            device.kind === "wsl"
+                ? promisify(execFile)("wsl.exe", ["--distribution", name, "--exec", command, path], {
+                      encoding: "buffer",
+                      timeout: 10_000,
+                  })
+                : promisify(execFile)("adb", ["-s", name, "shell", "-T", command, path], {
+                      encoding: "buffer",
+                      timeout: 10_000,
+                  });
+        const readDevice = async () => {
+            if (device.kind === "wsl") {
+                return (await runDevice("cat")).stdout;
+            }
+            const localPath = join(host.path, "device-copy.bin");
+            await promisify(execFile)("adb", ["-s", name, "pull", path, localPath], { timeout: 10_000 });
+            return await readFile(localPath);
+        };
+        let uploaded = false;
+        try {
+            await using computer = await helper.openComputer({ link: (await startComputer(relay.origin, host)).href });
+            const id = device.kind === "wsl" ? `wsl:${name}` : `adb:${createHash("sha256").update(name).digest("hex")}`;
+            const target = computer
+                .list()
+                .fileTargets.find(
+                    (entry) => entry.target.kind === device.kind && entry.target.profileId === id,
+                )?.target;
+            if (target === undefined) {
+                throw new Error("Expected the selected device to be advertised as a file target");
+            }
+            const bytes = Uint8Array.from({ length: 256 * 1024 + 1 }, (_, index) => index % 256);
+            const saved = await computer.uploadFile({ target, directory: device.directory, name: nameOnDisk, bytes });
+            uploaded = true;
+            expect(saved.endsWith(`/${nameOnDisk}`)).toBe(true);
+            expect(await readDevice()).toEqual(Buffer.from(bytes));
+            expect((await computer.downloadFile({ target, path: saved })).bytes).toEqual(bytes);
+            await expect(
+                computer.uploadFile({ target, directory: device.directory, name: nameOnDisk, bytes: new Uint8Array() }),
+            ).rejects.toMatchObject({ code: "file_exists" });
+            expect(await readDevice()).toEqual(Buffer.from(bytes));
+            await computer.uploadFile({
+                target,
+                directory: device.directory,
+                name: nameOnDisk,
+                bytes: new Uint8Array(),
+                replace: true,
+            });
+            expect((await computer.downloadFile({ target, path })).bytes).toEqual(new Uint8Array());
+        } finally {
+            try {
+                if (uploaded) {
+                    await runDevice("rm");
+                }
+            } finally {
+                await runClayton(["stop"], host.path);
+            }
+        }
+    }, 60_000);
+}
+
+const adbSerial = process.env["CLAYTON_TEST_ANDROID_SERIAL"];
+if (adbSerial !== undefined) {
+    test("Given an authorized Android device, When the agent opens its terminal, Then the Android PTY runs input and reports its size and exit code", async () => {
+        await using host = await temporaryStateDirectory();
+        const executable = process.env["CLAYTON_TEST_ADB_EXECUTABLE"];
+        const sdk = join(host.path, "sdk");
+        const tools = join(sdk, "platform-tools");
+        const adb = join(tools, "adb.exe");
+        let environment = process.env;
+        if (process.platform === "win32" && executable !== undefined) {
+            await mkdir(tools, { recursive: true });
+            await copyFile(executable, adb);
+            for (const dll of ["AdbWinApi.dll", "AdbWinUsbApi.dll"]) {
+                await copyFile(join(dirname(executable), dll), join(tools, dll));
+            }
+            environment = { ...process.env, ANDROID_HOME: sdk };
+        }
+        try {
+            await using computer = await helper.openComputer({
+                link: (await startComputer(relay.origin, host, environment)).href,
+            });
+            const profileId = `adb:${createHash("sha256").update(adbSerial).digest("hex")}`;
+            expect(computer.list().profiles.some(({ id }) => id === profileId)).toBe(true);
+            if (environment !== process.env) {
+                // Device discovery used a real SDK client. The issued profile must now work through the live ADB server.
+                await unlink(adb);
+            }
+            await using terminal = await computer.createTerminal(profileId);
+            const result = await terminal.interact({
+                text: `printf 'clayton-size:%s\\n' "$(stty size)"`,
+                keys: ["enter"],
+                waitFor: { text: "clayton-size:30 100" },
+                timeoutMilliseconds: 15_000,
+            });
+            expect(result.waited).toBe("text-appeared");
+            const ended = await terminal.interact({ text: "exit 23", keys: ["enter"], waitFor: { exit: true } });
+            expect(ended.exitCode).toBe(23);
+        } finally {
+            await runClayton(["stop"], host.path);
+        }
+    }, 60_000);
+}
 
 test("Given a terminal shared with an AI agent, When the agent joins and runs a command, Then it reads the output from the screen", async () => {
     await using shared = await startSharedTerminal(relay.origin, testShell.command);
@@ -665,8 +809,12 @@ async function startCuttableProxy(target: URL) {
 const shellProfile = process.platform === "win32" ? "powershell" : "sh";
 
 /** Runs `clayton start` against a relay as a person would and returns the computer invitation it prints. */
-async function startComputer(relayOrigin: string, directory: StateDirectory): Promise<URL> {
-    const started = await runClayton(["start", "--relay", relayOrigin], directory.path);
+async function startComputer(
+    relayOrigin: string,
+    directory: StateDirectory,
+    environment: NodeJS.ProcessEnv = process.env,
+): Promise<URL> {
+    const started = await runClayton(["start", "--relay", relayOrigin], directory.path, undefined, environment);
     expect(started.code).toBe(0);
     return new URL(started.stdout.match(/https?:\/\/\S+\/computer\/\S+#\S+/u)?.[0] ?? "");
 }

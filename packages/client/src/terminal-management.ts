@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { displayIndexSchema, executableQuerySchema } from "./files.ts";
+import { displayIndexSchema, executableQuerySchema, fileTargetEntrySchema } from "./files.ts";
 import { encryptionSecretSchema, identifierSchema, secretSchema } from "./identifiers.ts";
 
 export const TERMINAL_MANAGEMENT_FEATURE = "terminal-management";
@@ -26,6 +26,8 @@ const managementStateSchema = v.object({
     sqliteReading: v.optional(v.literal(true)),
     fileWatching: v.optional(v.literal(true)),
     fileHome: v.optional(v.pipe(v.string(), v.maxLength(32768))),
+    fileTargets: v.optional(v.pipe(v.array(fileTargetEntrySchema), v.maxLength(MAX_SHELL_PROFILES + 1))),
+    fileTargetBrowsing: v.optional(v.literal(true)),
     executableProbe: v.optional(v.picklist(["windows", "unix"])),
     screenPickerOnHost: v.optional(v.literal(true)),
     jsonScript: v.optional(v.literal("powershell")),

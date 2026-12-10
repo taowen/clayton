@@ -4,6 +4,8 @@ import {
     ClaytonTimeoutError,
     connectViewer,
     createClaytonApi,
+    type FileTarget,
+    type FileTargetEntry,
     importTerminalKey,
     type ManagementReply,
     type ManagementRequest,
@@ -27,9 +29,23 @@ export interface Computer extends AsyncDisposable {
     readonly list: () => Readonly<{
         profiles: readonly Readonly<ManagementState["profiles"][number]>[];
         terminals: readonly Readonly<ManagementState["terminals"][number]>[];
+        fileTargets: readonly Readonly<FileTargetEntry>[];
     }>;
     readonly createTerminal: (profileId: string) => Promise<ComputerTerminal>;
     readonly openTerminal: (terminalId: string) => Promise<ComputerTerminal>;
+    readonly uploadFile: (options: {
+        readonly target: FileTarget;
+        readonly directory: string;
+        readonly name: string;
+        readonly bytes: Uint8Array;
+        readonly replace?: boolean;
+        readonly signal?: AbortSignal;
+    }) => Promise<string>;
+    readonly downloadFile: (options: {
+        readonly target: FileTarget;
+        readonly path: string;
+        readonly signal?: AbortSignal;
+    }) => Promise<{ readonly name: string; readonly bytes: Uint8Array }>;
     /** Disconnects the agent and its terminal views. Running terminals remain on the computer. */
     readonly close: () => Promise<void>;
 }
@@ -140,6 +156,7 @@ export async function openComputer(options: {
                 size: { cols: 80, rows: 24 },
                 passive: true,
                 followProgramStatus: false,
+                fileExplorer: true,
                 signal: AbortSignal.any([signal, attempt.signal]),
                 onManagement: (reply) => {
                     switch (reply.kind) {
@@ -336,10 +353,40 @@ export async function openComputer(options: {
         management = { kind: "closed" };
         await queue;
     };
+    const fileConnection = async (outer: AbortSignal | undefined) => {
+        const deadline = AbortSignal.any([
+            signal,
+            ...(outer === undefined ? [] : [outer]),
+            AbortSignal.timeout(120_000),
+        ]);
+        try {
+            const viewer = await within(live(), deadline);
+            return { files: viewer.files, deadline };
+        } catch (cause) {
+            if (!deadline.aborted || cause instanceof ClaytonError) {
+                throw cause;
+            }
+            if (cause instanceof DOMException && cause.name === "TimeoutError") {
+                throw new ClaytonTimeoutError("file transfer", { cause });
+            }
+            throw new ClaytonCancellationError({ cause });
+        }
+    };
     return {
-        list: () => state,
+        list: () => ({ ...state, fileTargets: state.fileTargets ?? [] }),
         createTerminal: (profileId) => open({ action: "create", profileId }),
         openTerminal: (terminalId) => open({ action: "open", terminalId }),
+        uploadFile: async (options) => {
+            const { files, deadline } = await fileConnection(options.signal);
+            return await files.upload(options.directory, options.name, options.bytes, deadline, () => undefined, {
+                target: options.target,
+                replace: options.replace === true,
+            });
+        },
+        downloadFile: async (options) => {
+            const { files, deadline } = await fileConnection(options.signal);
+            return await files.download(options.path, deadline, () => undefined, options.target);
+        },
         close,
         [Symbol.asyncDispose]: close,
     };

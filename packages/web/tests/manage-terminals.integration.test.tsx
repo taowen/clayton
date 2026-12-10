@@ -49,6 +49,9 @@ test("Given a new Clayton host, When its owner opens two shells, Then both can b
         expect(logs.stdout).toMatch(/Terminal launch completed in \d+ ms\./u);
         const firstMode = firstPane.getByRole("combobox", { name: "First pane" });
         const secondMode = secondPane.getByRole("combobox", { name: "Second pane" });
+        expect(
+            within(secondMode).getByRole("option", { name: /^(Windows|Linux|macOS) Files$/u, selected: true }),
+        ).toBeTruthy();
         for (const name of ["New terminal", "Devices", "Files"]) {
             expect(firstPane.queryByRole("button", { name })).toBeNull();
         }

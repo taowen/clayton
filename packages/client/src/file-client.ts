@@ -10,10 +10,12 @@ import {
     type FileRequest,
     type FileResult,
     type FileSearchEntry,
+    type FileTarget,
     fileRequestSchema,
     MAX_FILE_BYTES,
     type SqliteRows,
     type SqliteSelect,
+    TARGET_FILE_REQUEST_TIMEOUT_MILLISECONDS,
 } from "./files.ts";
 import { generateIdentifier } from "./identifiers.ts";
 import type { ManagementState } from "./terminal-management.ts";
@@ -60,19 +62,25 @@ export interface FileClient {
         signal: AbortSignal,
     ) => Promise<readonly boolean[]>;
     readonly root: () => string | null;
-    readonly list: (path: string, signal: AbortSignal, offset?: number) => Promise<DirectoryListing>;
+    readonly list: (
+        path: string,
+        signal: AbortSignal,
+        offset?: number,
+        target?: FileTarget,
+    ) => Promise<DirectoryListing>;
     readonly upload: (
         directory: string,
         name: string,
         bytes: Uint8Array,
         signal: AbortSignal,
         progress: (bytes: number) => void,
-        options?: { readonly replace?: boolean },
+        options?: { readonly replace?: boolean; readonly target?: FileTarget },
     ) => Promise<string>;
     readonly download: (
         path: string,
         signal: AbortSignal,
         progress: (bytes: number, total: number) => void,
+        target?: FileTarget,
     ) => Promise<{ readonly name: string; readonly bytes: Uint8Array }>;
 }
 function checkAbort(signal: AbortSignal): void {
@@ -103,6 +111,8 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
               readonly screens: boolean;
               readonly screenRecovery: boolean;
               readonly jsonScript: boolean;
+              readonly targetedTransfers: boolean;
+              readonly targetBrowsing: boolean;
               readonly home: string | null;
               readonly root: string | null;
           }
@@ -143,11 +153,16 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
             case "read":
             case "cancel":
                 return capability.kind === "ready" || (capability.kind === "management" && capability.root !== null);
+            case "target-upload":
+            case "target-download":
+                return capability.kind === "management" && capability.targetedTransfers;
+            case "target-list":
+                return capability.kind === "management" && capability.targetBrowsing;
             default:
                 return operation satisfies never;
         }
     };
-    const call = async (request: FileRequest, outer: AbortSignal): Promise<FileResult> => {
+    const call = async (request: FileRequest, outer: AbortSignal, timeout?: number): Promise<FileResult> => {
         checkAbort(outer);
         if (!v.safeParse(fileRequestSchema, request).success) {
             throw new ClaytonError("invalid_file_request", "Check the filename, folder path and file size.");
@@ -168,7 +183,7 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
         const signal = AbortSignal.any([
             outer,
             AbortSignal.timeout(
-                request.operation === "screen-read" ? (request.offset === 0 ? 65_000 : 30_000) : 20_000,
+                timeout ?? (request.operation === "screen-read" ? (request.offset === 0 ? 65_000 : 30_000) : 20_000),
             ),
         ]);
         const value = await new Promise<FileResult>((resolve, reject) => {
@@ -180,6 +195,9 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
                 finish();
                 if (request.operation === "run-json-script" && capability.kind === "management") {
                     send(generateIdentifier(), { operation: "cancel", id });
+                }
+                if (request.operation === "target-list") {
+                    cancel(request.id);
                 }
                 reject(
                     outer.aborted && !(outer.reason instanceof DOMException && outer.reason.name === "TimeoutError")
@@ -233,15 +251,20 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
         };
     };
     const download = async (
-        operation: "download" | "sqlite-snapshot",
-        path: string,
+        request:
+            | { readonly operation: "download" | "sqlite-snapshot"; readonly path: string }
+            | { readonly operation: "target-download"; readonly path: string; readonly target: FileTarget },
         outer: AbortSignal,
         progress: (bytes: number, total: number) => void,
     ) => {
         const id = generateIdentifier();
         const signal = AbortSignal.any([outer, AbortSignal.timeout(120_000)]);
         try {
-            const file = await call({ operation, id, path }, signal);
+            const file = await call(
+                { ...request, id },
+                signal,
+                request.operation === "target-download" ? TARGET_FILE_REQUEST_TIMEOUT_MILLISECONDS : undefined,
+            );
             if (file.kind !== "file") {
                 throw invalid();
             }
@@ -387,7 +410,7 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
         },
         canSnapshotSqlite: () => capability.kind === "management" && capability.sqliteSnapshot,
         snapshotSqlite: async (path, signal) =>
-            (await download("sqlite-snapshot", path, signal, () => undefined)).bytes,
+            (await download({ operation: "sqlite-snapshot", path }, signal, () => undefined)).bytes,
         canReadSqlite: () => capability.kind === "management" && capability.sqliteReading,
         selectSqlite: async (path, query, signal) => {
             const result = await call({ operation: "sqlite-select", path, query }, signal);
@@ -426,8 +449,13 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
             return result.found;
         },
         root: () => (capability.kind === "ready" || capability.kind === "management" ? capability.root : null),
-        list: async (path, signal, offset = 0) => {
-            const result = await call({ operation: "list", path, offset }, signal);
+        list: async (path, signal, offset = 0, target) => {
+            const result = await call(
+                target === undefined
+                    ? { operation: "list", path, offset }
+                    : { operation: "target-list", id: generateIdentifier(), target, path, offset },
+                signal,
+            );
             if (result.kind !== "directory") {
                 throw invalid();
             }
@@ -444,7 +472,9 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
                 checkAbort(signal);
                 const accepted = await call(
                     {
-                        operation: "upload",
+                        ...(options?.target === undefined
+                            ? { operation: "upload" }
+                            : { operation: "target-upload", target: options.target }),
                         id,
                         directory,
                         name,
@@ -465,7 +495,11 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
                     }
                     progress(offset + chunk.byteLength);
                 }
-                const result = await call({ operation: "commit", id }, signal);
+                const result = await call(
+                    { operation: "commit", id },
+                    signal,
+                    options?.target === undefined ? undefined : TARGET_FILE_REQUEST_TIMEOUT_MILLISECONDS,
+                );
                 if (result.kind !== "saved") {
                     throw invalid();
                 }
@@ -474,7 +508,12 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
                 cancel(id);
             }
         },
-        download: (path, signal, progress) => download("download", path, signal, progress),
+        download: (path, signal, progress, target) =>
+            download(
+                target === undefined ? { operation: "download", path } : { operation: "target-download", path, target },
+                signal,
+                progress,
+            ),
     };
     return {
         client,
@@ -496,6 +535,8 @@ export function createFileClient(send: (requestId: string, request: FileRequest)
                 sqliteSnapshot: fileExplorer && state.sqliteSnapshot === true,
                 screens: state.screens !== undefined,
                 jsonScript: fileExplorer && state.jsonScript === "powershell",
+                targetedTransfers: fileExplorer && state.fileTargets !== undefined,
+                targetBrowsing: fileExplorer && state.fileTargetBrowsing === true,
                 screenRecovery: state.screenRecovery === true,
             };
         },

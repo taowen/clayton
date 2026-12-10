@@ -3,6 +3,7 @@ import { identifierSchema } from "./identifiers.ts";
 
 export const FILE_EXPLORER_FEATURE = "file-explorer-v1";
 export const FILE_CHUNK_BYTES = 192 * 1024;
+export const TARGET_FILE_REQUEST_TIMEOUT_MILLISECONDS = 90_000;
 export const displayIndexSchema = v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(15));
 export const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const path = v.pipe(
@@ -13,6 +14,24 @@ const path = v.pipe(
 const integer = v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(MAX_FILE_BYTES));
 const hash = v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/u));
 const data = v.pipe(v.string(), v.maxLength((FILE_CHUNK_BYTES * 4) / 3));
+const targetProfileId = v.pipe(v.string(), v.minLength(1), v.maxLength(80));
+export const fileTargetSchema = v.variant("kind", [
+    v.object({ kind: v.literal("windows") }),
+    v.object({ kind: v.literal("linux") }),
+    v.object({ kind: v.literal("macos") }),
+    v.object({ kind: v.literal("wsl"), profileId: targetProfileId }),
+    v.object({ kind: v.literal("android"), profileId: targetProfileId }),
+]);
+export type FileTarget = Readonly<v.InferOutput<typeof fileTargetSchema>>;
+export const fileTargetEntrySchema = v.object({
+    target: fileTargetSchema,
+    label: v.pipe(v.string(), v.minLength(1), v.maxLength(160)),
+});
+export interface FileTargetEntry {
+    readonly target: FileTarget;
+    readonly label: string;
+}
+
 export const executableQuerySchema = v.object({
     location: v.picklist(["path", "system", "programs", "unix"]),
     relative: v.pipe(
@@ -86,6 +105,17 @@ const executableProbeRequest = v.object({
     queries: v.pipe(v.array(executableQuerySchema), v.minLength(1), v.maxLength(32)),
 });
 
+const uploadFields = {
+    id: identifierSchema,
+    directory: path,
+    name: v.pipe(v.string(), v.minLength(1), v.maxLength(255)),
+    size: integer,
+    hash,
+    // Older hosts ignore this option and still refuse to overwrite an existing file.
+    replace: v.optional(v.boolean()),
+};
+const directoryOffset = v.optional(v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(1_000_000)));
+
 const fileSystemRequests = [
     v.object({ operation: v.literal("watch"), id: identifierSchema, path }),
     v.object({ operation: v.literal("unwatch"), id: identifierSchema }),
@@ -107,24 +137,21 @@ const fileSystemRequests = [
     v.object({
         operation: v.literal("list"),
         path,
-        offset: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(1_000_000))),
+        offset: directoryOffset,
     }),
     v.object({
-        operation: v.literal("upload"),
+        operation: v.literal("target-list"),
         id: identifierSchema,
-        directory: path,
-        name: v.pipe(v.string(), v.minLength(1), v.maxLength(255)),
-        size: integer,
-        hash,
-        /**
-         * Replace a regular file of the same name. Hosts that predate it ignore the field and keep refusing with
-         * `file_exists`, so a sender never mistakes an old host's refusal for a replacement.
-         */
-        replace: v.optional(v.boolean()),
+        target: fileTargetSchema,
+        path,
+        offset: directoryOffset,
     }),
+    v.object({ operation: v.literal("upload"), ...uploadFields }),
+    v.object({ operation: v.literal("target-upload"), target: fileTargetSchema, ...uploadFields }),
     v.object({ operation: v.literal("write"), id: identifierSchema, offset: integer, data }),
     v.object({ operation: v.literal("commit"), id: identifierSchema }),
     v.object({ operation: v.literal("download"), id: identifierSchema, path }),
+    v.object({ operation: v.literal("target-download"), target: fileTargetSchema, id: identifierSchema, path }),
     v.object({ operation: v.literal("sqlite-select"), path, query: sqliteSelectSchema }),
     v.object({ operation: v.literal("sqlite-snapshot"), id: identifierSchema, path }),
     v.object({ operation: v.literal("read"), id: identifierSchema, offset: integer }),

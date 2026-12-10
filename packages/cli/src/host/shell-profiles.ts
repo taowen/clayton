@@ -6,12 +6,19 @@ import { posix, win32 } from "node:path";
 import { promisify } from "node:util";
 import { MAX_SHELL_PROFILES } from "@clayton/client";
 
-export interface ShellProfile {
+interface ShellProfileCommand {
     readonly id: string;
     readonly label: string;
     readonly command: string;
     readonly args: readonly string[];
 }
+
+export type ShellProfile = ShellProfileCommand &
+    (
+        | { readonly kind: "host" }
+        | { readonly kind: "wsl"; readonly distribution: string }
+        | { readonly kind: "android"; readonly serial: string }
+    );
 
 const run = promisify(execFile);
 
@@ -46,6 +53,8 @@ async function adbShellProfiles(
         const model = details.find((field) => /^model:[A-Za-z0-9._-]{1,64}$/u.test(field))?.slice("model:".length);
         const name = model?.replaceAll("_", " ").slice(0, 160 - "ADB ·  ()".length - serial.length);
         profiles.set(serial, {
+            kind: "android",
+            serial,
             id: `adb:${createHash("sha256").update(serial).digest("hex")}`,
             label: `ADB · ${name === undefined ? serial : `${name} (${serial})`}`,
             command,
@@ -100,7 +109,7 @@ export async function detectShellProfiles(
     const add = async (id: string, label: string, name: string, directories: readonly string[]) => {
         const command = await locate(name, directories);
         if (command !== null) {
-            results.push({ id, label, command, args: [] });
+            results.push({ kind: "host", id, label, command, args: [] });
         }
     };
     if (platform !== "win32") {
@@ -158,6 +167,8 @@ export async function detectShellProfiles(
         ];
         for (const name of distributions.slice(0, MAX_SHELL_PROFILES - results.length)) {
             results.push({
+                kind: "wsl",
+                distribution: name,
                 id: `wsl:${name}`,
                 label: `WSL · ${name}`,
                 command: wsl,

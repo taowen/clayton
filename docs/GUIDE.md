@@ -71,6 +71,11 @@ progress and can be cancelled; interrupted uploads are not presented as complete
 encrypted chunks and does not store file contents. Access is as the operating-system account running Clayton, not
 restricted to the starting directory. Desktop browsers use a side panel; phones use a full-screen panel.
 
+In the computer workspace, the pane menu has one **Files** entry for the host and one for each available WSL
+distribution or authorized Android device. Select an entry to browse, upload, and download on that system.
+Agents can select the same systems through the file API. See **Transfer files to Windows, WSL, or Android** in the
+agent guide at `/doc/agent.md` on your relay. Android file transfers and interactive terminals use the host's ADB server.
+
 An older host keeps working for terminal access and shows an update message in **Files**. The owner can run
 `npx @portalcrew/clayton@latest restart` to update it; restarting ends the current terminal. Newer browsers do not
 send file requests to hosts that have not advertised support.

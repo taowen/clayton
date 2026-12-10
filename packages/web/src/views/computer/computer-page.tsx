@@ -15,6 +15,7 @@ import {
     type TerminalManagementStore,
     type WorkspacePane,
     type WorkspacePaneId,
+    workspaceFileOptions,
     workspacePaneOptions,
 } from "../../view-models/computer/terminal-management-store.ts";
 import { currentComputerName } from "../../view-models/terminal/computer-navigation-store.ts";
@@ -45,6 +46,7 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
         showDevices,
         showSharing,
         setPane,
+        openDeviceFiles,
         openAgent,
         revealFile,
         startRename,
@@ -63,6 +65,7 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
     }
 
     const reconnecting = phase.link === "reconnecting";
+    const fileOptions = workspaceFileOptions(phase.list);
     const pending = reconnecting || phase.operation !== null;
     const terminalOptions = phase.list.terminals.map(({ id, label }) => ({ id, label, value: `terminal:${id}` }));
     const screens = phase.list.screens ?? [];
@@ -159,14 +162,24 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
                 value={
                     pane.kind === "screen"
                         ? `screen:${pane.display}`
-                        : selected === null
-                          ? pane.kind
-                          : `terminal:${selected.id}`
+                        : pane.kind === "files" && pane.target !== undefined
+                          ? `files:${pane.target.profileId}`
+                          : selected === null
+                            ? pane.kind
+                            : `terminal:${selected.id}`
                 }
                 onChange={(event) => {
                     const value = event.currentTarget.value;
                     if (value === "terminals") {
                         showList(id);
+                        return;
+                    }
+                    if (value === "files") {
+                        setPane(id, "files");
+                        return;
+                    }
+                    if (fileOptions.devices.some((option) => option.id === value)) {
+                        openDeviceFiles(id, value);
                         return;
                     }
                     const option = options.find(({ id }) => id === value);
@@ -186,6 +199,12 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
                 }}
             >
                 {options.map(({ id, label }) => (
+                    <option key={id} value={id}>
+                        {label}
+                    </option>
+                ))}
+                <option value="files">{fileOptions.hostLabel}</option>
+                {fileOptions.devices.map(({ id, label }) => (
                     <option key={id} value={id}>
                         {label}
                     </option>

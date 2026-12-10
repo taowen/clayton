@@ -1,4 +1,4 @@
-import { ClaytonError, type DirectoryListing, type FileClient } from "@clayton/client";
+import { ClaytonError, type DirectoryListing, type FileClient, type FileTarget } from "@clayton/client";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { readBrowserFile, saveBrowserFile } from "../../services/browser-files.ts";
 import type { Clipboard } from "../../services/clipboard.ts";
@@ -34,7 +34,11 @@ const problem = (cause: unknown) =>
     cause instanceof ClaytonError ? cause.message : "The file operation could not be completed. Try again.";
 
 /** Owns directory navigation and transfers; none of its actions sends terminal input. */
-export function createFileExplorerStore(getClient: () => FileClient | null, clipboard: Clipboard): FileExplorerStore {
+export function createFileExplorerStore(
+    getClient: () => FileClient | null,
+    clipboard: Clipboard,
+    target?: Extract<FileTarget, { readonly profileId: string }>,
+): FileExplorerStore {
     let lifetime: AbortController | null = null;
     let active: AbortController | null = null;
     let copying: AbortController | null = null;
@@ -57,7 +61,7 @@ export function createFileExplorerStore(getClient: () => FileClient | null, clip
             const signal = AbortSignal.any([controller.signal, lifetime.signal, AbortSignal.timeout(30_000)]);
             set({ path, revealedName, folder: { kind: "loading" } });
             try {
-                const listing = await client().list(path, signal);
+                const listing = await client().list(path, signal, 0, target);
                 if (!signal.aborted) {
                     set({ path: listing.path, folder: { kind: "ready", listing } });
                 }
@@ -108,7 +112,7 @@ export function createFileExplorerStore(getClient: () => FileClient | null, clip
         };
         return {
             folder: { kind: "loading" },
-            path: getClient()?.root() ?? "",
+            path: target === undefined ? (getClient()?.root() ?? "") : target.kind === "android" ? "/sdcard" : "/",
             revealedName: null,
             operation: { kind: "idle", notice: "" },
             open: () => {
@@ -158,7 +162,7 @@ export function createFileExplorerStore(getClient: () => FileClient | null, clip
                 const offset = folder.listing.next;
                 set({ folder: { kind: "more", listing: folder.listing } });
                 void Promise.resolve()
-                    .then(() => client().list(folder.listing.path, signal, offset))
+                    .then(() => client().list(folder.listing.path, signal, offset, target))
                     .then((listing) => {
                         if (!signal.aborted) {
                             set({
@@ -195,8 +199,13 @@ export function createFileExplorerStore(getClient: () => FileClient | null, clip
                         let completed = 0;
                         for (const file of files) {
                             const bytes = await readBrowserFile(file, signal);
-                            await client().upload(directory, file.name, bytes, signal, (done) =>
-                                progress(completed + done, total),
+                            await client().upload(
+                                directory,
+                                file.name,
+                                bytes,
+                                signal,
+                                (done) => progress(completed + done, total),
+                                target === undefined ? undefined : { target },
                             );
                             completed += file.size;
                         }
@@ -208,7 +217,7 @@ export function createFileExplorerStore(getClient: () => FileClient | null, clip
             },
             download: (path, name) => {
                 void transfer(`Downloading ${name}`, async (signal, progress) => {
-                    const file = await client().download(path, signal, progress);
+                    const file = await client().download(path, signal, progress, target);
                     signal.throwIfAborted();
                     saveBrowserFile(file);
                     return `Downloaded ${name}`;

@@ -3,7 +3,7 @@ import { type AccessTerm, ClaytonError, createClaytonApi, type TerminalSize } fr
 import * as v from "valibot";
 import { describeRelayRetry } from "../host/relay-connection.ts";
 import { type Sharing, type SharingStatus, startSharing } from "../host/sharing.ts";
-import { startTerminalSession } from "../host/terminal-session.ts";
+import { startTerminalSession, type TerminalProcess } from "../host/terminal-session.ts";
 import type { ComputerIdentity } from "../state/identity-store.ts";
 import { attachInputSchema, type SharingState, type TerminalStatus, writeJsonLine } from "./control-protocol.ts";
 
@@ -47,6 +47,7 @@ export function startHostedTerminal(options: {
     readonly env: Readonly<Record<string, string>>;
     readonly relayOrigin: string;
     readonly log: (line: string) => void;
+    readonly terminalProcess?: TerminalProcess | undefined;
 }): HostedTerminal {
     const { log } = options;
     const startedAt = Date.now();
@@ -59,6 +60,7 @@ export function startHostedTerminal(options: {
         args: options.args,
         cwd: options.cwd,
         env: options.env,
+        terminalProcess: options.terminalProcess,
         size: INITIAL_SIZE,
         send: (channel, message) => {
             const local = locals.get(channel);

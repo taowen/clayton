@@ -244,6 +244,31 @@ const saved = await uploadFile({ access, directory: path, name: "notes.md", byte
 An existing name fails with `file_exists` unless you pass `replace: true`. A listing stops at 5000 entries
 and says `truncated`. `files_unsupported` means the computer runs a Clayton too old for files.
 
+### Transfer files to Windows, WSL, or Android
+
+After `openComputer`, inspect `computer.list().fileTargets`. Pass the `target` from the matching entry to
+`computer.uploadFile()` or `computer.downloadFile()`. Each entry has a label and a target with a `kind`. Native
+computers use `windows`, `linux`, or `macos`. A `wsl` target identifies a distribution, and an `android` target
+identifies an authorized ADB device. Match the label and device serial when several devices are present.
+
+```js
+const { fileTargets } = computer.list();
+const device = fileTargets.find(({ target, label }) => target.kind === "android" && label === chosenLabel);
+if (!device) throw new Error("The selected Android device is not available");
+const path = await computer.uploadFile({
+    target: device.target,
+    directory: "/sdcard/Download",
+    name: "sample.txt",
+    bytes: new TextEncoder().encode("Hello from Clayton.\n"),
+});
+const downloaded = await computer.downloadFile({ target: device.target, path });
+```
+
+Use an absolute path in the selected filesystem. The same 32 MiB limit applies. A transfer needs no open terminal and
+uses the host's existing WSL user or Android debugging permissions. The ordinary terminal file methods still access
+the shared computer's native filesystem. An empty `fileTargets` list can indicate an older host. The host detects WSL
+distributions and authorized Android devices when it starts.
+
 ## Leave
 
 When the work is done, or the person asks, leave. Your access ends and the device list no longer shows you. Leaving

@@ -1,6 +1,7 @@
 import {
     ClaytonError,
     connectViewer,
+    type FileTarget,
     importTerminalKey,
     type ManagementErrorCode,
     type ManagementReply,
@@ -32,18 +33,37 @@ interface OpenTerminal {
 }
 
 export type WorkspacePaneId = "first" | "second";
+type DeviceFileTarget = Extract<FileTarget, { readonly profileId: string }>;
 export type WorkspacePane =
     | { readonly kind: "terminals" }
     | { readonly kind: "agents"; readonly store: AgentCatalogStore }
-    | { readonly kind: "files"; readonly store: FileExplorerStore }
+    | { readonly kind: "files"; readonly store: FileExplorerStore; readonly target: DeviceFileTarget | undefined }
     | { readonly kind: "screen"; readonly display: number; readonly store: ScreenPreviewStore }
     | { readonly kind: HistoryAgentId; readonly store: AgentHistoryStore };
 type PaneChoice = Exclude<WorkspacePane["kind"], "screen">;
 export const workspacePaneOptions = [
     { id: "terminals", label: "Terminals" },
-    { id: "files", label: "Files" },
     { id: "agents", label: "Agents" },
 ] as const;
+
+export function workspaceFileOptions(list: ManagementState) {
+    const host = list.fileTargets?.find(({ target }) => !("profileId" in target));
+    const devices =
+        list.fileTargetBrowsing === true
+            ? (list.fileTargets ?? []).flatMap(({ label, target }) =>
+                  "profileId" in target
+                      ? [
+                            {
+                                id: `files:${target.profileId}`,
+                                label: `${label.replace(/^ADB · /u, "Android · ")} Files`,
+                                target,
+                            },
+                        ]
+                      : [],
+              )
+            : [];
+    return { hostLabel: host === undefined ? "Files" : `${host.label} Files`, devices };
+}
 
 const paneIds = ["first", "second"] as const;
 
@@ -86,6 +106,7 @@ interface ComputerState {
     readonly showList: (pane: WorkspacePaneId) => void;
     readonly revealFile: (id: WorkspacePaneId, path: string) => void;
     readonly setPane: (pane: WorkspacePaneId, kind: PaneChoice) => void;
+    readonly openDeviceFiles: (pane: WorkspacePaneId, optionId: string) => void;
     readonly navigation: ComputerNavigationStore;
     readonly showDevices: () => void;
     readonly showSharing: () => void;
@@ -171,18 +192,30 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
                 pane.store.getState().close();
             }
         };
-        const createFiles = () => createFileExplorerStore(() => connection?.files ?? null, application.clipboard);
-        const setPane = (id: WorkspacePaneId, kind: PaneChoice, catalog?: AgentCatalog) => {
+        const createFiles = (target?: DeviceFileTarget) =>
+            createFileExplorerStore(() => connection?.files ?? null, application.clipboard, target);
+        const setPane = (
+            id: WorkspacePaneId,
+            kind: PaneChoice,
+            { catalog, target }: { readonly catalog?: AgentCatalog; readonly target?: DeviceFileTarget } = {},
+        ) => {
             const { phase, openedAgents } = get();
-            if (phase.kind !== "ready" || connection === null || phase.panes[id].kind === kind) {
+            if (phase.kind !== "ready" || connection === null) {
                 return;
             }
-            closePane(phase.panes[id]);
+            const previous = phase.panes[id];
+            if (
+                previous.kind === kind &&
+                (previous.kind !== "files" || previous.target?.profileId === target?.profileId)
+            ) {
+                return;
+            }
+            closePane(previous);
             const pane: WorkspacePane =
                 kind === "terminals"
                     ? { kind }
                     : kind === "files"
-                      ? { kind, store: createFiles() }
+                      ? { kind, target, store: createFiles(target) }
                       : kind === "agents"
                         ? { kind, store: agents }
                         : {
@@ -273,7 +306,10 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
                                 link: "connected",
                                 list: withTerminalNames(message.state),
                                 selected: { first: null, second: null },
-                                panes: { first: { kind: "terminals" }, second: { kind: "files", store: files } },
+                                panes: {
+                                    first: { kind: "terminals" },
+                                    second: { kind: "files", store: files, target: undefined },
+                                },
                                 operation: null,
                                 dialog: null,
                                 problem: null,
@@ -563,7 +599,7 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
                 const { phase } = agents.getState();
                 const match = phase.kind === "unsupported" ? undefined : phase.found.find((agent) => agent.id === id);
                 if (match !== undefined) {
-                    setPane(pane, id, match.catalog);
+                    setPane(pane, id, { catalog: match.catalog });
                 }
             },
             open: () => {
@@ -624,6 +660,15 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
                 }
             },
             setPane,
+            openDeviceFiles: (pane, optionId) => {
+                const { phase } = get();
+                if (phase.kind === "ready") {
+                    const device = workspaceFileOptions(phase.list).devices.find(({ id }) => id === optionId);
+                    if (device !== undefined) {
+                        setPane(pane, "files", { target: device.target });
+                    }
+                }
+            },
             revealFile: (id, path) => {
                 const target = id === "first" ? "second" : "first";
                 setPane(target, "files");
