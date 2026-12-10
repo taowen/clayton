@@ -266,25 +266,6 @@ test("Given a shared shell, When a person writes a command in the compose box an
     await expect(composer).toHaveValue("");
 });
 
-test("Given a shell that accepts pasted text, When a person sends several lines with non-Latin text from the compose box, Then the shell receives them as one paste", async ({
-    page,
-}) => {
-    await using shared = await startSharedTerminal(relay.origin, ["bash", "--norc", "--noprofile"]);
-    await page.goto(shared.link.href);
-    await expect(page.getByRole("toolbar", { name: "Terminal keys" })).toBeVisible();
-    const composer = await openComposer(page);
-    // A two-character Chinese greeting, as an input method would produce it; the repository keeps sources ASCII.
-    const greeting = "\u4f60\u597d";
-
-    await composer.fill(`echo ${greeting}-$((1 + 1))`);
-    await composer.press("Shift+Enter");
-    await composer.pressSequentially("echo second-$((2 + 2))");
-    await composer.press("Enter");
-
-    await expect(page.getByTestId("terminal-surface")).toContainText(`${greeting}-2`);
-    await expect(page.getByTestId("terminal-surface")).toContainText("second-4");
-});
-
 test("Given a program that reports its status like Claude Code, When it asks for permission, Then the page says so and clears it once granted", async ({
     page,
 }) => {

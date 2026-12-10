@@ -14,7 +14,7 @@
         "build": "pnpm agent:codegen && vite build",
         "build:cli": "pnpm --filter @portalcrew/clayton build",
         "typegen": "wrangler types worker-configuration.d.ts --include-env false",
-        "typecheck": "pnpm typegen && pnpm --filter './packages/**' --recursive --if-present typecheck && pnpm typecheck:tooling",
+        "typecheck": "pnpm typegen && pnpm --filter \"./packages/**\" --recursive --if-present typecheck && pnpm typecheck:tooling",
         "typecheck:tooling": "tsc --project tsconfig.tooling.json",
         "lint": "biome ci --error-on-warnings && pnpm check:no-chinese && pnpm check:view-hooks && pnpm check:store-subscribe && pnpm check:architecture",
         "check:no-chinese": "node scripts/check-no-chinese.ts",
@@ -27,6 +27,7 @@
         "test:cli": "pnpm --dir packages/cli test",
         "test:e2e": "pnpm --filter @clayton/e2e test",
         "check:static": "pnpm typecheck && pnpm build && pnpm lint && pnpm knip",
+        "check:staged": "pnpm typecheck && pnpm check:no-chinese && pnpm check:view-hooks && pnpm biome check --error-on-warnings --staged --files-ignore-unknown=true --no-errors-on-unmatched && pnpm check:architecture",
         "ci:check": "pnpm check:static && pnpm test:worker && pnpm test:cli && pnpm test:agent && pnpm test:web",
         "db:generate:terminal-relay-do": "drizzle-kit generate --config drizzle/drizzle.terminal-relay-do.config.ts",
         "postinstall": "node scripts/generate-sql-modules.ts && node scripts/generate-agent-documents.ts && simple-git-hooks",
@@ -35,7 +36,7 @@
         "test:agent": "pnpm --dir packages/agent test"
     },
     "simple-git-hooks": {
-        "pre-commit": "pnpm typecheck && pnpm check:no-chinese && pnpm check:view-hooks && pnpm biome check --error-on-warnings --staged --files-ignore-unknown=true --no-errors-on-unmatched && pnpm check:architecture"
+        "pre-commit": "if command -v pnpm >/dev/null 2>&1; then pnpm run check:staged; else pnpm.cmd run check:staged; fi"
     },
     "devDependencies": {
         "@biomejs/biome": "catalog:",

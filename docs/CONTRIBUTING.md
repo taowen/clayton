@@ -23,10 +23,11 @@ open an issue describing the problem or the outcome they need; the maintainers d
 
 ## Local development
 
-Install Git and the Node
-version in [.nvmrc](../.nvmrc). Use Corepack to select the pnpm version pinned in [package.json](../package.json):
+Install Git and the Node version in [.nvmrc](../.nvmrc). Initialize the pinned Orca sources and use Corepack to select
+the pnpm version in [package.json](../package.json). These commands also run in PowerShell on Windows.
 
 ```sh
+git submodule update --init --recursive --depth 1
 corepack enable
 pnpm install --frozen-lockfile
 ```
@@ -44,7 +45,8 @@ In another terminal, share a shell with that local relay and open the printed li
 node packages/cli/src/cli/entrypoint.ts share --relay http://localhost:5173
 ```
 
-Build the distributable CLI with `pnpm build:cli`; the bundle is `packages/cli/dist/cli.js`.
+Run `pnpm build` to build the browser application and Worker. Run `pnpm build:cli` to bundle the distributable CLI at
+`packages/cli/dist/cli.js`. See [TESTING.md](TESTING.md) for the test commands.
 
 ### Orca history compatibility
 

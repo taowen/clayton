@@ -16,6 +16,8 @@ Run only the suites related to a change during development. `pnpm ci:check` repr
 and integration suites when diagnosing CI. `pnpm test:e2e` builds the production application first and needs
 Playwright's Chromium (`pnpm --filter @clayton/e2e exec playwright install chromium`).
 
+Run these commands from PowerShell on Windows. The CLI shell scenarios require PowerShell 7 (`pwsh.exe` on `PATH`).
+
 ## Test boundaries
 
 Every suite runs the production code paths through a real product boundary. `@clayton/test-support` starts the real

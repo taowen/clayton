@@ -51,6 +51,10 @@ export default defineConfig({
     resolve: {
         alias: [{ find: "@", replacement: fileURLToPath(new URL("./packages/web/src", import.meta.url)) }],
     },
+    optimizeDeps: {
+        // Scan Clayton's entry without also scanning the vendored Orca application's HTML.
+        entries: ["index.html"],
+    },
     server: {
         host: "localhost",
         port: 5173,

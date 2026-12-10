@@ -1,4 +1,5 @@
 import { globSync } from "node:fs";
+import { sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cruise, format, getAvailableTranspilers } from "dependency-cruiser";
 import extractDepcruiseOptions from "dependency-cruiser/config-utl/extract-depcruise-options";
@@ -14,7 +15,10 @@ if (typescript?.available !== true) {
 }
 
 const sourceDirectories = globSync("packages/*/src").sort();
-const sourceFiles = globSync("packages/*/src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}").sort();
+// dependency-cruiser reports paths with forward slashes on every platform.
+const sourceFiles = globSync("packages/*/src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}")
+    .map((source) => source.replaceAll(sep, "/"))
+    .sort();
 if (sourceFiles.length === 0) {
     throw new Error("Architecture analysis found no production source files in packages/*/src.");
 }
