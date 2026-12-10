@@ -32,8 +32,18 @@ corepack enable
 pnpm install --frozen-lockfile
 ```
 
-Run the browser application and the Worker together with Vite. The Worker and its Durable Object run in a local
-`workerd`; no Cloudflare account or production secret is needed:
+On Windows, start the browser application, Worker and CLI host for manual testing from PowerShell 7:
+
+```powershell
+.\Start-Clayton.ps1
+```
+
+Open the printed computer link and choose **New terminal**. See [the manual browser checklist](TESTING.md#manual-browser-testing-on-windows)
+for what to check with the sample workspace. Press Ctrl+C in PowerShell to stop the local stack. Use `-Production` to
+request a link from the existing production relay with the built CLI.
+
+To run the browser application and Worker on their own, start Vite. The Worker and its Durable Object run in a local
+`workerd` without Cloudflare credentials:
 
 ```sh
 pnpm dev

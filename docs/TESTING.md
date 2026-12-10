@@ -18,6 +18,45 @@ Playwright's Chromium (`pnpm --filter @clayton/e2e exec playwright install chrom
 
 Run these commands from PowerShell on Windows. The CLI shell scenarios require PowerShell 7 (`pwsh.exe` on `PATH`).
 
+## Manual browser testing on Windows
+
+From the repository root in PowerShell 7, run:
+
+```powershell
+.\Start-Clayton.ps1
+```
+
+Open the one-time link printed by the script in your browser. The local computer opens with its own daemon and a
+workspace containing `sample.txt`. The workspace lives under `.wrangler/clayton-manual-workspace` and keeps edits
+between runs. If `sample.txt` is missing, the launcher creates it again.
+
+If the link has expired or has already been used, keep the launcher running and use a second PowerShell window in the
+repository root:
+
+```powershell
+.\Start-Clayton.ps1 -NewLink
+```
+
+Open the new one-time link from that terminal to connect to the same local workspace.
+
+| Feature | What to do | What to expect |
+| --- | --- | --- |
+| Terminal input | Choose **New terminal** → **Command Prompt**, then run `type sample.txt`. | The terminal prints `Clayton manual test sample.` for the original sample. |
+| Compose | Open **Compose**, enter `echo manual-compose-%OS%`, and send it. | The same terminal shows `manual-compose-Windows_NT`. |
+| Files | Select **Windows Files** in the other pane and download `sample.txt`. Upload a separate text file and run `dir` in the terminal. | The downloaded content matches the sample. The uploaded file appears in both the Files pane and the shell. |
+| Device files | Select a WSL distribution or Android device's **Files** entry. Open a writable folder and upload a sample file. | The file appears on the selected device and can be downloaded from the same pane. |
+| Reconnect | Refresh the browser and select the same terminal again if needed. | The terminal shows its previous output. |
+| Sharing and devices | Use **Share computer** and open the new link in a private window. In the original window, open the computer menu, choose **Devices with access**, and disconnect the new device. | The private window connects to the same computer, then loses access when disconnected. |
+
+Press Ctrl+C in the launcher window to stop the local Worker and test daemon.
+
+The Agent and Web integration suites can exercise file transfers through a real WSL distribution or authorized
+Android device. Set `CLAYTON_TEST_WSL_DISTRIBUTION` or `CLAYTON_TEST_ANDROID_SERIAL` to the exact target before running
+`pnpm test:agent` or `pnpm test:web`.
+The scenarios create and remove their own temporary files under `/tmp` or `/sdcard/Download`, respectively.
+On Windows, also set `CLAYTON_TEST_ADB_EXECUTABLE` to the SDK's `adb.exe` to verify that the terminal uses the live ADB
+server after its temporary discovery client is removed.
+
 ## Test boundaries
 
 Every suite runs the production code paths through a real product boundary. `@clayton/test-support` starts the real
