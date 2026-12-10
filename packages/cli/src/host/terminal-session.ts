@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import {
     type HostMessage,
     MAX_OUTPUT_CHUNK_LENGTH,
@@ -101,6 +102,7 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
 
     const windows = process.platform === "win32";
     const program = [options.command, ...options.args].join(" ").slice(0, MAX_PROGRAM_LENGTH);
+    const executable = basename(options.command).slice(0, MAX_PROGRAM_LENGTH);
     const child =
         options.terminalProcess ??
         pty.spawn(options.command, [...options.args], {
@@ -231,6 +233,7 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
                     size,
                     title,
                     program,
+                    executable,
                     data: first,
                 });
                 if (state.followsProgramStatus) {

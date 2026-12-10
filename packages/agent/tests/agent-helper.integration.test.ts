@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { connect, createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { createClaytonApi } from "@clayton/client";
+import { createClaytonApi, MAX_MANAGED_TERMINALS } from "@clayton/client";
 import {
     computerIdFromLink,
     type LocalRelay,
@@ -50,6 +50,16 @@ beforeAll(async () => {
 afterAll(async () => {
     await relay.close();
     await helperDirectory[Symbol.asyncDispose]();
+});
+
+test("Given an agent following the published guide, When it reads the invitation instructions, Then it is directed to pair with the computer", async () => {
+    const response = await fetch(new URL("/doc/agent.md", relay.origin));
+    expect(response.ok).toBe(true);
+    const guide = await response.text();
+    expect(guide).toContain("await joinComputer({ link");
+    expect(guide).toContain("await openComputer({ access");
+    expect(guide).not.toContain("joinTerminal");
+    expect(guide).not.toContain("Earlier terminal links");
 });
 
 test("Given a shared computer, When the agent selects its native filesystem, Then it can upload and download a file without opening a terminal", async () => {
@@ -443,6 +453,60 @@ test("Given one computer invitation, When the agent creates two terminals, Then 
     }
 }, 60_000);
 
+test("Given a computer already running as many terminals as it allows, When the agent ends one, Then the computer stops listing it and the agent can open another", async () => {
+    await using directory = await temporaryStateDirectory();
+    try {
+        const link = await startComputer(relay.origin, directory);
+        await using computer = await helper.openComputer({ link: link.href });
+        for (let count = 0; count < MAX_MANAGED_TERMINALS; count += 1) {
+            await (await computer.createTerminal(shellProfile)).close();
+        }
+        await expect(computer.createTerminal(shellProfile)).rejects.toMatchObject({ code: "terminal_limit" });
+        const [ended] = computer.list().terminals;
+
+        await computer.endTerminal(ended?.id ?? "");
+
+        expect(computer.list().terminals).toHaveLength(MAX_MANAGED_TERMINALS - 1);
+        expect(computer.list().terminals.map(({ id }) => id)).not.toContain(ended?.id);
+        await using replacement = await computer.createTerminal(shellProfile);
+        expect((await runSum(replacement, "replaced", 42)).matchedText).toBe("replaced-42");
+        // Ending a terminal that is already gone leaves the computer as the agent wants it.
+        await computer.endTerminal(ended?.id ?? "");
+    } finally {
+        await runClayton(["stop"], directory.path);
+    }
+}, 120_000);
+
+test("Given a computer invitation used in one process, When a new process loads the saved computer access, Then it can reopen the computer until the device is revoked", async () => {
+    await using host = await temporaryStateDirectory();
+    await using files = await temporaryStateDirectory();
+    const accessPath = join(files.path, "computer.json");
+    try {
+        const link = await startComputer(relay.origin, host);
+        const script = `
+import { readFileSync } from "node:fs";
+import { joinComputer, saveComputerAccess } from ${JSON.stringify(pathToFileURL(join(helperDirectory.path, "clayton-agent.mjs")).href)};
+await saveComputerAccess(process.argv[1], await joinComputer({ link: readFileSync(0, "utf8"), label: "Returning agent" }));
+`;
+        const joined = promisify(execFile)(process.execPath, ["--input-type=module", "--eval", script, accessPath], {
+            signal: AbortSignal.timeout(30_000),
+        });
+        joined.child.stdin?.end(link.href);
+        await joined;
+        const access = await helper.loadComputerAccess(accessPath);
+        await using computer = await helper.openComputer({ access });
+        await using terminal = await computer.createTerminal(shellProfile);
+        expect((await runSum(terminal, "returning", 42)).matchedText).toBe("returning-42");
+        const api = createClaytonApi(relay.origin, fetch);
+        const devices = await api.listDevices(access.computerId, access.deviceCredential, AbortSignal.timeout(10_000));
+        expect(devices.filter(({ label }) => label === "Returning agent")).toHaveLength(1);
+        await api.endDevice(access.computerId, access.deviceCredential, access.deviceId, AbortSignal.timeout(10_000));
+        await expect(helper.openComputer({ access })).rejects.toMatchObject({ code: "access_ended" });
+    } finally {
+        await runClayton(["stop"], host.path);
+    }
+}, 90_000);
+
 test("Given an agent working on a computer, When the network drops its connections, Then its terminals keep working and it can open more", async () => {
     await using directory = await temporaryStateDirectory();
     // The agent reaches the relay through a proxy the scenario can cut, as a network failure would.
@@ -572,6 +636,41 @@ test("Given a terminal, When an agent asks to run a script in a language that te
     const language = process.platform === "win32" ? "sh" : "powershell";
 
     await expect(session.run({ language, script: "echo nope" })).rejects.toMatchObject({ code: "run_unsupported" });
+});
+
+test("Given a shell shared by a path that contains a space, When an agent runs a script, Then it runs and reports its output", async ({
+    skip,
+}) => {
+    await using directory = await temporaryStateDirectory();
+    const command = await shellInPathWithSpace(directory.path);
+    if (command === null) {
+        skip("PowerShell 7 is not installed");
+        return;
+    }
+    await using shared = await startSharedTerminal(relay.origin, command);
+    const access = await helper.joinTerminal({ link: shared.link.href });
+    await using session = await helper.openSession({ access });
+    const posix = process.platform !== "win32";
+
+    const result = await session.run({
+        language: posix ? "sh" : "powershell",
+        script: posix ? "echo spaced-ok" : "Write-Output 'spaced-ok'",
+    });
+
+    expect(result.output.trim()).toBe("spaced-ok");
+    expect(result.exitCode).toBe(0);
+}, 60_000);
+
+test("Given a non-shell program with a shell name in its arguments, When the agent calls run, Then it declines to send shell input", async () => {
+    await using directory = await temporaryStateDirectory();
+    const program = join(directory.path, "sh");
+    await writeFile(program, 'process.stdin.resume(); process.stdout.write("ready\\n");');
+    await using shared = await startSharedTerminal(relay.origin, [process.execPath, program]);
+    const access = await helper.joinTerminal({ link: shared.link.href });
+    await using session = await helper.openSession({ access });
+    await expect(
+        session.run({ language: "sh", script: "echo unexpected", timeoutMilliseconds: 1_500 }),
+    ).rejects.toMatchObject({ code: "run_unsupported" });
 });
 
 test("Given an agent with access, When it uploads, lists and downloads a file, Then the bytes arrive unchanged without touching the terminal", async () => {
@@ -807,6 +906,27 @@ async function startCuttableProxy(target: URL) {
 }
 
 const shellProfile = process.platform === "win32" ? "powershell" : "sh";
+
+/**
+ * A shell reached through an absolute path with a space in it, the way Windows installs PowerShell 7 under
+ * "Program Files". Returns null where this machine has no such shell.
+ */
+async function shellInPathWithSpace(directory: string): Promise<readonly string[] | null> {
+    if (process.platform === "win32") {
+        const installed = join(process.env["ProgramFiles"] ?? "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
+        return (await stat(installed).then(
+            () => true,
+            () => false,
+        ))
+            ? [installed, "-NoLogo", "-NoProfile"]
+            : null;
+    }
+    const spaced = join(directory, "a shell");
+    await mkdir(spaced);
+    const link = join(spaced, "sh");
+    await symlink("/bin/sh", link);
+    return [link];
+}
 
 /** Runs `clayton start` against a relay as a person would and returns the computer invitation it prints. */
 async function startComputer(

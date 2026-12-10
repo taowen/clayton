@@ -27,14 +27,28 @@ directory so `import ... from "./clayton-agent.mjs"` finds it.
 
 ## Open the computer and use its terminals
 
-For a `/computer/…` link, open it once in a Node process. Keep the computer connection open while working. Pick a
-profile from `computer.list().profiles` to start a terminal, or a terminal ID from `computer.list().terminals` to
-connect to a running program. Separate terminal connections can work in parallel.
+For a `/computer/…` link, redeem the full URL once with `joinComputer` and immediately save the returned device access.
+Choose an access file for this computer in your private helper directory outside the project. On Windows, use a
+directory under your user profile with permissions restricted to your account.
+Pass the link through standard input to your pairing script so it stays out of command-line arguments.
 
 ```js
-import { openComputer } from "./clayton-agent.mjs";
+import { readFileSync } from "node:fs";
+import { joinComputer, saveComputerAccess } from "./clayton-agent.mjs";
 
-await using computer = await openComputer({ link, label: "My agent" });
+const link = readFileSync(0, "utf8");
+const access = await joinComputer({ link, label: "My agent" });
+await saveComputerAccess("./computer-access.json", access);
+```
+
+Reuse that file across commands and sessions. The link is only for pairing, and the saved access replaces it.
+Keep the path to the file for later and discard any copies of the link. Load the access before opening the computer.
+
+```js
+import { loadComputerAccess, openComputer } from "./clayton-agent.mjs";
+
+const access = await loadComputerAccess("./computer-access.json");
+await using computer = await openComputer({ access, label: "My agent" });
 const { profiles, terminals } = computer.list();
 const first = terminals[0];
 if (first) {
@@ -49,9 +63,12 @@ if (profile) {
 }
 ```
 
-Closing a view leaves its program running. `openComputer` consumes the one-time invitation, reconnects after drops
-and renews views while its access lasts; then ask for a new invitation. Check `computer.list()` before retrying
-`createTerminal`.
+Keep the computer connection open while working. Closing a view leaves its program running, and a computer holds at
+most 16 terminals: reopen yours from `computer.list()`, and end one you created with `await computer.endTerminal(id)`.
+`profiles` and `terminals` hold entries with an `id` for API calls and a `label` for display.
+`openComputer` reconnects after drops and renews views while the device has access. Use `access.accessExpiresAt` to check when access
+ends. Ask for a new invitation if you have no usable saved access, or if the relay reports that access expired or
+was revoked. Check `computer.list()` before retrying `createTerminal`.
 
 ## Inspect Windows controls
 
@@ -59,53 +76,24 @@ Download [`windows-uia.ps1`](./agent/windows-uia.ps1). Its SHA-256 is `{{WINDOWS
 Verify the download and run its source as a script block in the host Windows PowerShell terminal.
 It prints the active window as JSON.
 
-## Earlier terminal links
-
-The following helpers continue to work with existing `/terminal/…` invitations. These grant one terminal and
-cannot open the computer workspace.
-
-### Join once, keep the access
-
-`link` is the sharing link exactly as the person gave it, wherever they put it: the full URL, including the part
-after `#` (surrounding whitespace is ignored). Join with it once and save the returned access with `saveAccess`, which
-writes a file only your account can read. Then delete every copy of the link you made; the saved access replaces it.
-A link works once, within 10 minutes of being shared; if joining reports `sharing_link_invalid`, ask the person for a
-new link. The person sees you in their device list under your label and can disconnect you at any time.
-
-```js
-import { joinTerminal, saveAccess } from "./clayton-agent.mjs";
-const access = await joinTerminal({ link, label: "<your agent name> · <operating system>" });
-await saveAccess("./access.json", access);
-```
-
-Later steps, in the same process or a new one, load it again:
-
-```js
-import { loadAccess } from "./clayton-agent.mjs";
-const access = await loadAccess("./access.json");
-```
-
-`access.accessExpiresAt` is when your access ends, in milliseconds since the epoch. It never outlasts the access of
-the person who shared with you, and it cannot be renewed: after it, ask the person for a new link.
-
 ## Read and type
 
-Every call opens the terminal, does one thing, and closes it again, so each step can be its own process.
+Open a terminal by ID from the computer connection. Keep its view open for a sequence of steps.
 
 ```js
-import { interact } from "./clayton-agent.mjs";
+await using terminal = await computer.openTerminal(terminalId);
 
 // Read the screen.
-const { screen } = await interact({ access });
+const { screen } = await terminal.interact();
 
 // Type a command and press Enter; returns once the output has been quiet for a second.
-await interact({ access, text: "ls -la", keys: ["enter"] });
+await terminal.interact({ text: "ls -la", keys: ["enter"] });
 
-// For a command's exit code and output, use session.run() (see "Run scripts").
+// For a command's exit code and output, use terminal.run() (see "Run scripts").
 
 // Answer a full-screen program such as Claude Code: move, confirm, or interrupt.
-await interact({ access, keys: ["down", "enter"] });
-await interact({ access, keys: ["escape"], waitFor: "nothing" });
+await terminal.interact({ keys: ["down", "enter"] });
+await terminal.interact({ keys: ["escape"], waitFor: "nothing" });
 ```
 
 `interact` returns `{ screen, waited, matchedText, exitCode, programStatus, sharedProgram }`:
@@ -118,10 +106,8 @@ await interact({ access, keys: ["escape"], waitFor: "nothing" });
   read the screen and decide.
 - `matchedText` is which awaited text appeared when `waited` is `text-appeared`, otherwise `null`.
 - `exitCode` is the shared program's exit code once it has exited, otherwise `null`.
-- `sharedProgram` is the command line the terminal was shared with, such as `pwsh.exe` or `claude`. When that program
-  exits, the shared terminal ends and nobody can restart it remotely: if the person shared a program directly rather
-  than a shell, never quit it (with `/exit`, `ctrl-c`, `ctrl-d` or the like) unless they asked you to and understand
-  they must share again.
+- `sharedProgram` is the terminal's original command line, such as `pwsh.exe` or `claude`. When that program
+  exits, the terminal ends. Get authorization before quitting a running program the person gave you access to.
 - `programStatus` is what the program last reported about itself, for programs that report their status, such as
   Claude Code: `{ state, kind, progress, app, message }` with `state` one of `idle`, `working`, `done`, `blocked` or
   `error`, or `none` for a program that reports nothing, which on a Windows computer is every program. `blocked`
@@ -169,34 +155,24 @@ held for the whole timeout. To drive such a program:
 - Programs that do not use the alternate screen, such as `top`, leave their last frame above the shell prompt when
   they exit. Use a done marker, as above, to know you are back at the prompt.
 
-`timeoutMilliseconds` bounds both waiting for the
-terminal and waiting for output: 30 seconds by default, at most 600. A `signal` cancels a call. Opening the terminal retries once by itself after
-a network failure; nothing is typed until it is open. You never change the terminal's size: you see it
-at the size the people using it chose.
+`timeoutMilliseconds` bounds waiting for the terminal and its output. The default is 30 seconds and the maximum is
+600 seconds. A `signal` cancels a call. The view uses the terminal size chosen by the people using it.
 
 ## Many steps: one session
 
-Each `interact` call joins the terminal anew, which suits steps run as separate processes. For a sequence of steps in
-one process, such as watching a long task, open a session: one connection for reading, typing, waiting and files.
-Calls run one at a time. When the connection drops, for example on a network failure or because the person
-restarted Clayton, the session opens it again and carries on, even in the middle of a wait; input is never sent
-twice. When your access has ended, calls fail with `access_ended`.
-
-```js
-import { loadAccess, openSession } from "./clayton-agent.mjs";
-await using session = await openSession({ access: await loadAccess("./access.json") });
-const { screen } = await session.interact({ history: 100 });
-const { entries } = await session.listFiles();
-```
+Calls on an open terminal run one at a time. When the connection drops, the view reconnects and can continue a wait.
+When you start another process, load the saved computer access there and reopen the terminal by ID. When access to
+the computer has ended, calls fail with `access_ended`.
 
 ## Run scripts
 
-`session.run()` runs a script in a child of the terminal's shell, encoded so it needs no quoting, and returns
-`{ exitCode, output }` with all output and errors. Use `language: "powershell"` in PowerShell and Command Prompt
-terminals, `"sh"` in sh, bash and zsh. A long script fails with `script_too_long`: upload it and run the file.
+`terminal.run()` runs a script in a child of the terminal's shell, encoded so it needs no quoting, and returns
+`{ exitCode, output }` with all output and errors. Use `language: "powershell"` in Windows PowerShell, PowerShell 7
+and Command Prompt terminals. Use `"sh"` in sh, bash and zsh. If a script fails with `script_too_long`, upload it and
+run the file.
 
 ```js
-const { exitCode, output } = await session.run({ language: "sh", script: `grep -c "it's" notes.txt` });
+const { exitCode, output } = await terminal.run({ language: "sh", script: `grep -c "it's" notes.txt` });
 ```
 
 ## Drive a coding agent in the terminal
@@ -208,10 +184,10 @@ answers often run longer than one screen:
 
 ```js
 const busy = (screen) => screen.lines.some((line) => /esc to interrupt|\(\d+s · /.test(line)); // this program's busy line
-await session.interact({ text: "Summarize the build scripts in this repository.", keys: ["enter"], waitFor: "nothing" });
+await terminal.interact({ text: "Summarize the build scripts in this repository.", keys: ["enter"], waitFor: "nothing" });
 let result;
 do {
-    result = await session.interact({
+    result = await terminal.interact({
         waitFor: { until: (screen) => !busy(screen), holdMilliseconds: 3_000 },
         timeoutMilliseconds: 600_000,
         history: 300,
@@ -233,12 +209,10 @@ Read and write files on the shared computer directly, without typing into the te
 operating-system account, so the same care applies as in the terminal. Each file can be up to 32 MiB.
 
 ```js
-import { downloadFile, listFiles, uploadFile } from "./clayton-agent.mjs";
-
-const { path, entries, truncated } = await listFiles({ access }); // entries: { name, path, kind, size }
-const { bytes } = await downloadFile({ access, path: entries[0].path });
+const { path, entries, truncated } = await terminal.listFiles(); // entries: { name, path, kind, size }
+const { bytes } = await terminal.downloadFile({ path: entries[0].path });
 const text = new TextDecoder().decode(bytes);
-const saved = await uploadFile({ access, directory: path, name: "notes.md", bytes: new TextEncoder().encode("…") });
+const saved = await terminal.uploadFile({ directory: path, name: "notes.md", bytes: new TextEncoder().encode("…") });
 ```
 
 An existing name fails with `file_exists` unless you pass `replace: true`. A listing stops at 5000 entries
@@ -271,21 +245,17 @@ distributions and authorized Android devices when it starts.
 
 ## Leave
 
-When the work is done, or the person asks, leave. Your access ends and the device list no longer shows you. Leaving
-again, or after your access already ended, also succeeds. Then delete your working directory.
-
-```js
-import { leaveTerminal, loadAccess } from "./clayton-agent.mjs";
-await leaveTerminal({ access: await loadAccess("./access.json") });
-```
+Close the computer connection when you finish the task. Keep saved access for later work while it is valid.
+To end access before it expires, the owner can disconnect your device under **Devices with access**. Delete the
+saved access file once you no longer need it.
 
 ## Errors
 
 Errors carry a machine-readable `code`; branch on it, never on the message.
 
-- `invalid_link`: not a Clayton sharing link. Ask for the link exactly as shared.
-- `sharing_link_invalid`: the link was used, expired, or revoked. Ask for a new link.
-- `invalid_access`: the saved access is missing or damaged. Join again with a new link.
+- `invalid_link`: the URL does not contain a valid computer invitation. Ask for the full computer link as shared.
+- `sharing_link_invalid`: the invitation was used, expired, or revoked. Load saved access if available.
+- `invalid_access`: the saved access is missing or damaged. Ask for a new computer invitation if you cannot recover it.
 - `access_ended` or `unauthorized`: your access expired or someone disconnected you. Stop, and tell the person.
 - `host_offline`: the terminal stayed unshared for the whole timeout. Tell the person.
 - `invalid_key`: a key name is not in the list above.

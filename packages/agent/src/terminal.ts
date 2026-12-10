@@ -50,6 +50,7 @@ export interface OpenTerminal {
     readonly programStatus: () => { readonly status: ProgramStatus; readonly reports: number };
     /** The command line the terminal was shared with; when that program exits, the shared terminal ends. */
     readonly sharedProgram: () => string | null;
+    readonly sharedExecutable: () => string | null;
     /** The computer's files, when the terminal was opened with `files` and the host supports them. */
     readonly files: () => FileClient | null;
     /** Calls `listener` after each output is rendered, on each status report, and on exit; returns how to stop. */
@@ -129,6 +130,7 @@ async function openOnce(
         });
     let title = "";
     let program: string | null = null;
+    let executable: string | null = null;
     let lastOutputAt = 0;
     let exitCode: number | null = null;
     let programStatus: ProgramStatus = { state: "none" };
@@ -164,6 +166,7 @@ async function openOnce(
                         onSnapshot: (snapshot) => {
                             title = snapshot.title;
                             program = snapshot.program ?? null;
+                            executable = snapshot.executable ?? null;
                             statusAwaited = true;
                             screen.reset();
                             screen.resize(snapshot.size.cols, snapshot.size.rows);
@@ -237,6 +240,7 @@ async function openOnce(
         exitCode: () => exitCode,
         programStatus: () => ({ status: programStatus, reports: statusReports }),
         sharedProgram: () => program,
+        sharedExecutable: () => executable,
         ended: () => endedBecause,
         files: () => connection?.files ?? null,
         onChange: (listener) => {

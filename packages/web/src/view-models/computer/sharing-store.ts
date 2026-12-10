@@ -30,7 +30,8 @@ function agentInstructions(origin: string, url: string): string {
     return [
         "Use Clayton to work on my computer.",
         `Read ${new URL("/doc/agent.md", origin).href} first. It provides the encrypted helper that opens the computer and lets you manage its terminals.`,
-        "Then join with this one-time link as that document describes. Keep it secret: it lets you open and control terminals as me.",
+        "If you already saved access for this computer, load it and reconnect. Otherwise, redeem the link once with joinComputer and immediately save the returned device access with saveComputerAccess in a private directory.",
+        "Reuse the saved access with loadComputerAccess and openComputer in later commands and sessions. Ask for a new invitation only if you have no usable saved access. Keep the invitation and saved access secret.",
         url,
     ].join("\n");
 }

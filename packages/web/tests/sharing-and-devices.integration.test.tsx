@@ -189,6 +189,8 @@ test("Given a sharing dialog, When the person shares with an AI agent, Then it s
     const instructions = within(dialog).getByRole("textbox", { name: /Instructions for the agent/u });
     const text = instructions.textContent ?? "";
     expect(text).toContain(`${relay.origin}/doc/agent.md`);
+    expect(text).toContain("saveComputerAccess");
+    expect(text).toContain("loadComputerAccess and openComputer in later commands and sessions");
     expect(text.split("\n").at(-1)).toBe(link);
     expect(within(dialog).queryByRole("img", { name: "QR code for the sharing link" })).toBeNull();
     await user.click(within(dialog).getByRole("radio", { name: "A person" }));

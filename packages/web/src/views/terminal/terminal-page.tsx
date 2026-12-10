@@ -205,19 +205,19 @@ function PhaseContent({
         case "no-access":
             return (
                 <Notice title="This browser has no access to this terminal">
-                    Ask the computer's owner for a new sharing link. A link works once, on one device.
+                    Open the computer workspace, or ask its owner for a computer invitation.
                 </Notice>
             );
         case "link-invalid":
             return (
                 <Notice title="This sharing link no longer works">
-                    It was already used, has expired, or was revoked. Ask for a new link.
+                    It was already used, has expired, or was revoked. Ask the owner for a computer invitation.
                 </Notice>
             );
         case "access-ended":
             return (
                 <Notice title="This device's access has ended">
-                    The access expired or the owner revoked it. Ask for a new sharing link.
+                    The access expired or the owner revoked it. Ask for a computer invitation.
                 </Notice>
             );
         case "failed":

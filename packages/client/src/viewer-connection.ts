@@ -47,6 +47,8 @@ interface ViewerEvents {
         readonly title: string;
         /** The command line the terminal was shared with, from hosts that say. */
         readonly program?: string | undefined;
+        /** The executable name without arguments, from hosts that report it. */
+        readonly executable?: string | undefined;
         readonly data: string;
     }) => void;
     readonly onOutput: (data: string) => void;

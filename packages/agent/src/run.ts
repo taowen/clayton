@@ -29,10 +29,16 @@ const MAX_LINE = { powershell: 30_000, cmd: 8_000, posix: 4_000 } as const;
 
 type Shell = keyof typeof MAX_LINE;
 
-/** The shell a terminal shares, from the program it was shared with. */
-function shellOf(sharedProgram: string | null): Shell | null {
-    const first = sharedProgram?.trim().match(/^"([^"]+)"|^(\S+)/u);
-    const executable = (first?.[1] ?? first?.[2] ?? "")
+/** Older hosts only report a display string. Read its first command without guessing from later arguments. */
+function legacyExecutable(sharedProgram: string | null): string {
+    const program = sharedProgram?.trim() ?? "";
+    const quoted = /^"([^"]+)"/u.exec(program)?.[1];
+    const windowsPath = /^(?:[a-z]:[\\/]|\\\\)[^"]+?\.(?:exe|cmd|bat|com)(?=\s|$)/iu.exec(program)?.[0];
+    return quoted ?? windowsPath ?? /^\S+/u.exec(program)?.[0] ?? "";
+}
+
+function shellNamed(path: string): Shell | null {
+    const executable = path
         .split(/[\\/]/u)
         .pop()
         ?.toLowerCase()
@@ -173,7 +179,8 @@ function decodeOutput(bytes: Uint8Array): string {
  * travels encoded, so it needs no quoting; the person watching sees one command line and the result marker.
  */
 export async function runScript(source: TerminalSource, options: RunOptions): Promise<RunResult> {
-    const shell = shellOf(source.current().sharedProgram());
+    const terminal = source.current();
+    const shell = shellNamed(terminal.sharedExecutable() ?? legacyExecutable(terminal.sharedProgram()));
     if (shell === null) {
         throw new ClaytonError(
             "run_unsupported",

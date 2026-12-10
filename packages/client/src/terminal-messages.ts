@@ -88,6 +88,7 @@ export const hostMessageSchema = v.variant("kind", [
          * shared terminal ends. Hosts that predate it leave it out.
          */
         program: v.optional(v.pipe(v.string(), v.maxLength(MAX_PROGRAM_LENGTH))),
+        executable: v.optional(v.pipe(v.string(), v.maxLength(MAX_PROGRAM_LENGTH))),
         data: v.pipe(v.string(), v.maxLength(MAX_SNAPSHOT_CHUNK_LENGTH)),
     }),
     v.object({ kind: v.literal("output"), data: v.pipe(v.string(), v.maxLength(MAX_OUTPUT_CHUNK_LENGTH)) }),
