@@ -1,4 +1,6 @@
 import {
+    type AgentHarness,
+    type AgentHarnessId,
     ClaytonCancellationError,
     ClaytonError,
     ClaytonTimeoutError,
@@ -30,8 +32,17 @@ export interface Computer extends AsyncDisposable {
         profiles: readonly Readonly<ManagementState["profiles"][number]>[];
         terminals: readonly Readonly<ManagementState["terminals"][number]>[];
         fileTargets: readonly Readonly<FileTargetEntry>[];
+        agentHarnesses: readonly Readonly<AgentHarness>[];
     }>;
     readonly createTerminal: (profileId: string) => Promise<ComputerTerminal>;
+    readonly startAgent: (options: {
+        readonly harness: AgentHarnessId;
+        readonly cwd: string;
+        readonly prompt: string;
+        readonly sessionId?: string;
+        readonly transcriptPath?: string;
+    }) => Promise<ComputerTerminal>;
+    readonly sendAgentPrompt: (terminalId: string, prompt: string) => Promise<void>;
     readonly openTerminal: (terminalId: string) => Promise<ComputerTerminal>;
     /**
      * Ends a terminal's program and removes the terminal from the computer, freeing its place among the few a computer
@@ -63,7 +74,26 @@ type Pending =
           readonly terminalId: string;
           readonly resolve: () => void;
           readonly reject: (error: unknown) => void;
+      }
+    | {
+          readonly kind: "prompt";
+          readonly terminalId: string;
+          readonly resolve: () => void;
+          readonly reject: (error: unknown) => void;
       };
+
+function describePendingAction(kind: Pending["kind"]): string {
+    switch (kind) {
+        case "open":
+            return "open this terminal";
+        case "end":
+            return "end this terminal";
+        case "prompt":
+            return "send a prompt to this agent session";
+        default:
+            return kind satisfies never;
+    }
+}
 
 /** How long one attempt to reach the computer may take, at first and after a drop. */
 const CONNECT_TIMEOUT_MILLISECONDS = 30_000;
@@ -217,6 +247,11 @@ export async function openComputer(
                                 waiting.resolve(reply);
                             }
                             return;
+                        case "management.prompt-sent":
+                            if (waiting?.kind === "prompt" && waiting.terminalId === reply.terminalId) {
+                                waiting.resolve();
+                            }
+                            return;
                         case "management.error":
                             if (waiting?.kind === "end" && reply.code === "terminal_missing") {
                                 state = {
@@ -228,7 +263,7 @@ export async function openComputer(
                                 waiting.reject(
                                     new ClaytonError(
                                         reply.code,
-                                        `The computer could not ${waiting.kind} this terminal.`,
+                                        `The computer could not ${describePendingAction(waiting.kind)}.`,
                                     ),
                                 );
                             }
@@ -343,6 +378,33 @@ export async function openComputer(
         }
     };
 
+    /** Sends one management request over the live viewer and waits for its matching reply until `deadline`. */
+    const sendManagementRequest = async <T>(
+        viewer: ViewerConnection,
+        request: ManagementRequest,
+        deadline: AbortSignal,
+        timeoutError: (error: unknown) => unknown,
+        createPending: (resolve: (value: T) => void, reject: (error: unknown) => void) => Pending,
+    ): Promise<T> => {
+        const reply = Promise.withResolvers<T>();
+        const waiting = createPending(reply.resolve, reply.reject);
+        const expire = () => {
+            discardConnection(viewer);
+            reply.reject(timeoutError(deadline.reason));
+        };
+        pending = waiting;
+        deadline.addEventListener("abort", expire, { once: true });
+        try {
+            viewer.manage(request);
+            return await reply.promise;
+        } finally {
+            deadline.removeEventListener("abort", expire);
+            if (pending === waiting) {
+                pending = null;
+            }
+        }
+    };
+
     /** Asks the computer to open a terminal and joins it, returning the terminal's own access. */
     const requestAccess = async (
         request: ManagementRequest,
@@ -364,25 +426,15 @@ export async function openComputer(
             if (deadline.aborted) {
                 throw failure(deadline.reason);
             }
-            const reply = Promise.withResolvers<Opened>();
-            const waiting: Pending = { kind: "open", resolve: reply.resolve, reject: reply.reject };
-            const expire = () => {
-                discardConnection(viewer);
-                reply.reject(failure(deadline.reason));
-            };
-            pending = waiting;
-            deadline.addEventListener("abort", expire, { once: true });
             try {
-                viewer.manage(request);
-                opened = await reply.promise;
+                opened = await sendManagementRequest<Opened>(viewer, request, deadline, failure, (resolve, reject) => ({
+                    kind: "open",
+                    resolve,
+                    reject,
+                }));
             } catch (error) {
                 if (!(repeatable && droppedInFlight(error))) {
                     throw error;
-                }
-            } finally {
-                deadline.removeEventListener("abort", expire);
-                if (pending === waiting) {
-                    pending = null;
                 }
             }
         }
@@ -441,29 +493,47 @@ export async function openComputer(
                 if (!state.terminals.some(({ id }) => id === terminalId)) {
                     return;
                 }
-                const reply = Promise.withResolvers<void>();
-                const waiting: Pending = { kind: "end", terminalId, resolve: reply.resolve, reject: reply.reject };
-                const expire = () => {
-                    discardConnection(viewer);
-                    reply.reject(failure(deadline.reason));
-                };
-                pending = waiting;
-                deadline.addEventListener("abort", expire, { once: true });
                 try {
-                    viewer.manage(request);
-                    await reply.promise;
+                    await sendManagementRequest<void>(viewer, request, deadline, failure, (resolve, reject) => ({
+                        kind: "end",
+                        terminalId,
+                        resolve,
+                        reject,
+                    }));
                     return;
                 } catch (error) {
                     if (!droppedInFlight(error)) {
                         throw error;
                     }
-                } finally {
-                    deadline.removeEventListener("abort", expire);
-                    if (pending === waiting) {
-                        pending = null;
-                    }
                 }
             }
+        });
+
+    const sendPrompt = (terminalId: string, prompt: string): Promise<void> =>
+        serially(async () => {
+            const request: ManagementRequest = { action: "send-agent-prompt", terminalId, prompt };
+            if (!v.safeParse(managementRequestSchema, request).success) {
+                throw new ClaytonError(
+                    "invalid_terminal_request",
+                    "Provide a running agent terminal and non-empty prompt.",
+                );
+            }
+            signal.throwIfAborted();
+            const deadline = AbortSignal.any([signal, AbortSignal.timeout(OPEN_TIMEOUT_MILLISECONDS)]);
+            const failure = (error: unknown) =>
+                deadline.aborted && !signal.aborted ? new ClaytonTimeoutError("sending agent prompt") : error;
+            const viewer = await within(live(), deadline).catch((error: unknown) => {
+                throw failure(error);
+            });
+            if (deadline.aborted) {
+                throw failure(deadline.reason);
+            }
+            await sendManagementRequest<void>(viewer, request, deadline, failure, (resolve, reject) => ({
+                kind: "prompt",
+                terminalId,
+                resolve,
+                reject,
+            }));
         });
 
     const close = async () => {
@@ -491,8 +561,18 @@ export async function openComputer(
         }
     };
     return {
-        list: () => ({ ...state, fileTargets: state.fileTargets ?? [] }),
+        list: () => ({ ...state, fileTargets: state.fileTargets ?? [], agentHarnesses: state.agentHarnesses ?? [] }),
         createTerminal: (profileId) => open({ action: "create", profileId }),
+        startAgent: ({ harness, cwd, prompt, sessionId, transcriptPath }) =>
+            open({
+                action: "start-agent",
+                harness,
+                cwd,
+                prompt,
+                ...(sessionId === undefined ? {} : { sessionId }),
+                ...(transcriptPath === undefined ? {} : { transcriptPath }),
+            }),
+        sendAgentPrompt: sendPrompt,
         openTerminal: (terminalId) => open({ action: "open", terminalId }),
         endTerminal: end,
         uploadFile: async (options) => {

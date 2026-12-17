@@ -51,6 +51,8 @@ export async function openPrimaryTerminal(invitation: URL): Promise<URL> {
                         target = reply.state.terminals[0]?.id ?? null;
                         ask();
                         return;
+                    case "management.prompt-sent":
+                        return;
                     case "management.opened":
                         opened.resolve(new URL(sharingLink(invitation.origin, reply.terminalId, reply)));
                         return;

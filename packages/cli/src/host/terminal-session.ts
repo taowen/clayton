@@ -61,6 +61,7 @@ export interface TerminalSession {
     readonly detachViewers: (matches: (channel: string) => boolean) => void;
     readonly viewerChannels: () => readonly string[];
     readonly inputFromViewer: (channel: string, data: string) => void;
+    readonly sendInput: (data: string) => void;
     readonly resizeFromViewer: (channel: string, size: TerminalSize) => void;
     readonly exited: Promise<number>;
     readonly terminate: () => void;
@@ -271,6 +272,9 @@ export function startTerminalSession(options: TerminalSessionOptions): TerminalS
             if (viewer.participation.kind === "participant" && active !== channel) {
                 activate(channel, viewer.participation.size);
             }
+            child.write(data);
+        },
+        sendInput: (data) => {
             child.write(data);
         },
         resizeFromViewer: (channel, viewerSize) => {

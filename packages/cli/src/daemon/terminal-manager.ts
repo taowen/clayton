@@ -1,7 +1,9 @@
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import {
     type AccessTerm,
+    type AgentSession,
     ClaytonError,
     createClaytonApi,
     generateEncryptionSecret,
@@ -14,6 +16,7 @@ import {
     managementLink,
 } from "@clayton/client";
 import { openAdbTerminal } from "../host/adb-shell.ts";
+import { type DetectedAgentHarness, detectAgentHarnesses } from "../host/agent-harnesses.ts";
 import { describeFileTargets, resolveFileTarget } from "../host/file-targets.ts";
 import { jsonScriptCapability } from "../host/json-script.ts";
 import { describeRelayRetry } from "../host/relay-connection.ts";
@@ -35,7 +38,11 @@ interface ManagedTerminal {
     readonly identity: ComputerIdentity;
     readonly terminal: HostedTerminal;
     readonly label: string;
+    agentSession: AgentSession | undefined;
 }
+
+type StartAgentRequest = Extract<ManagementRequest, { readonly action: "start-agent" }>;
+type SendAgentPromptRequest = Extract<ManagementRequest, { readonly action: "send-agent-prompt" }>;
 
 export function createTerminalManager(options: {
     readonly identities: IdentityStore;
@@ -52,6 +59,7 @@ export function createTerminalManager(options: {
         readonly cwd: string;
         readonly env: Readonly<Record<string, string>>;
         readonly profiles: readonly ShellProfile[];
+        readonly agentHarnesses: readonly DetectedAgentHarness[];
         readonly screenVideo: ScreenVideoSource | null;
     } | null = null;
 
@@ -59,7 +67,11 @@ export function createTerminalManager(options: {
         const terminalsState: ManagementState = {
             executableProbe: process.platform === "win32" ? "windows" : "unix",
             profiles: current?.profiles.map(({ id, label }) => ({ id, label })) ?? [],
-            terminals: [...terminals.values()].map(({ identity, label }) => ({ id: identity.computerId, label })),
+            terminals: [...terminals.values()].map(({ identity, label, agentSession }) => ({
+                id: identity.computerId,
+                label,
+                ...(agentSession === undefined ? {} : { agentSession }),
+            })),
         };
         if (current === null) {
             return { kind: "management.state", state: terminalsState };
@@ -68,6 +80,9 @@ export function createTerminalManager(options: {
             kind: "management.state",
             state: {
                 ...terminalsState,
+                ...(current.agentHarnesses.length === 0
+                    ? {}
+                    : { agentHarnesses: current.agentHarnesses.map(({ id, label }) => ({ id, label })) }),
                 fileExplorerRoot: current.cwd,
                 fileHome: homedir(),
                 fileTargets: describeFileTargets(process.platform, current.profiles),
@@ -99,6 +114,8 @@ export function createTerminalManager(options: {
         cwd: string,
         env: Readonly<Record<string, string>>,
         operation: AbortSignal,
+        agentSession?: AgentSession,
+        onExit?: () => void,
     ): Promise<ManagedTerminal> => {
         if (terminals.size >= MAX_MANAGED_TERMINALS) {
             throw new ClaytonError("terminal_limit", "Close a terminal before opening another.");
@@ -150,9 +167,10 @@ export function createTerminalManager(options: {
             terminalProcess?.kill();
             throw cause;
         }
-        const entry = { identity, terminal, label };
+        const entry: ManagedTerminal = { identity, terminal, label, agentSession };
         terminals.set(identity.computerId, entry);
         void terminal.exited.then(() => {
+            onExit?.();
             terminals.delete(identity.computerId);
             if (primaryId === identity.computerId) {
                 primaryId = null;
@@ -164,53 +182,169 @@ export function createTerminalManager(options: {
 
     const primary = () => (primaryId === null ? null : (terminals.get(primaryId) ?? null));
 
-    const handle = async (request: ManagementRequest, operation: AbortSignal): Promise<ManagementReply> => {
-        operation.throwIfAborted();
-        if (request.action === "open" || request.action === "close") {
-            const target = terminals.get(request.terminalId);
-            if (target === undefined) {
-                return failure("terminal_missing");
+    const occupiedTranscriptPaths = () => {
+        const paths = new Set<string>();
+        for (const entry of terminals.values()) {
+            const path = entry.agentSession?.transcriptPath;
+            if (path !== undefined) {
+                paths.add(path);
             }
-            if (request.action === "open") {
-                return await open(target, operation);
-            }
-            target.terminal.terminate();
-            await target.terminal.exited;
-            return state();
         }
+        return paths;
+    };
 
+    const sendAgentPrompt = async (
+        request: SendAgentPromptRequest,
+        operation: AbortSignal,
+    ): Promise<ManagementReply> => {
+        const target = terminals.get(request.terminalId);
+        if (target === undefined) {
+            return failure("terminal_missing");
+        }
+        const session = target.agentSession;
+        if (session === undefined || current === null) {
+            return failure("profile_unavailable");
+        }
+        const harness = current.agentHarnesses.find((item) => item.id === session.harness);
+        if (harness === undefined) {
+            return failure("profile_unavailable");
+        }
+        await harness.sendPrompt(target.terminal.sendInput, request.prompt, operation);
+        return { kind: "management.prompt-sent", terminalId: request.terminalId };
+    };
+
+    const startAgentSession = async (request: StartAgentRequest, operation: AbortSignal): Promise<ManagementReply> => {
         if (current === null) {
             return failure("profile_unavailable");
         }
-        let profile: ShellProfile | Pick<ShellProfile, "command" | "args" | "label"> | undefined;
-        if (request.action === "create") {
-            profile = current.profiles.find((shell) => shell.id === request.profileId);
-        } else {
-            const command = await resolveExecutable(
-                request.executable,
-                current.env,
-                AbortSignal.any([operation, AbortSignal.timeout(5000)]),
-            );
-            if (command !== null) {
-                profile = { command, args: [], label: request.label };
-            }
+        const harness = current.agentHarnesses.find((item) => item.id === request.harness);
+        if (harness === undefined) {
+            return failure("profile_unavailable");
         }
-        if (profile === undefined) {
+        const cwd = request.cwd.trim();
+        const directory = await stat(cwd).catch(() => null);
+        if (directory === null || !directory.isDirectory()) {
             return failure("profile_unavailable");
         }
         if (terminals.size >= MAX_MANAGED_TERMINALS) {
             return failure("terminal_limit");
         }
-        const entry = await launch(profile, current.identity.relayOrigin, current.cwd, current.env, operation);
+        const startedAt = Date.now();
+        const needsRolloutBinding = request.transcriptPath === undefined && request.sessionId === undefined;
+        const baseline = needsRolloutBinding
+            ? await harness.snapshotSessions(current.env, startedAt, operation)
+            : new Set<string>();
+        const folder = basename(cwd) || cwd;
+        const sessionLabel = `${harness.label} · ${folder}`.slice(0, 120);
+        const args = harness.buildArgs({
+            cwd,
+            prompt: request.prompt,
+            ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
+        });
+        const binding = new AbortController();
+        const entry = await launch(
+            { command: harness.command, args, label: sessionLabel },
+            current.identity.relayOrigin,
+            cwd,
+            agentSessionEnv(current.env),
+            operation,
+            {
+                harness: harness.id,
+                cwd,
+                startedAt,
+                ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
+                ...(request.transcriptPath === undefined ? {} : { transcriptPath: request.transcriptPath }),
+            },
+            () => binding.abort(),
+        );
         const { terminal } = entry;
         try {
             const opened = await open(entry, operation);
+            if (needsRolloutBinding) {
+                harness.watchSession({
+                    cwd,
+                    startedAt,
+                    environment: current.env,
+                    baseline,
+                    occupiedPaths: occupiedTranscriptPaths,
+                    signal: AbortSignal.any([binding.signal, signal]),
+                    onBound: ({ sessionId, transcriptPath }) => {
+                        if (entry.agentSession === undefined || !terminals.has(entry.identity.computerId)) {
+                            return;
+                        }
+                        entry.agentSession = { ...entry.agentSession, sessionId, transcriptPath };
+                        current?.sharing.publishManagement();
+                    },
+                });
+            }
             current?.sharing.publishManagement();
             return opened;
         } catch (error) {
+            binding.abort();
             terminal.terminate();
             await terminal.exited;
             throw error;
+        }
+    };
+
+    const handle = async (request: ManagementRequest, operation: AbortSignal): Promise<ManagementReply> => {
+        operation.throwIfAborted();
+        switch (request.action) {
+            case "open": {
+                const target = terminals.get(request.terminalId);
+                return target === undefined ? failure("terminal_missing") : await open(target, operation);
+            }
+            case "close": {
+                const target = terminals.get(request.terminalId);
+                if (target === undefined) {
+                    return failure("terminal_missing");
+                }
+                target.terminal.terminate();
+                await target.terminal.exited;
+                return state();
+            }
+            case "send-agent-prompt":
+                return await sendAgentPrompt(request, operation);
+            case "start-agent":
+                return await startAgentSession(request, operation);
+            case "create":
+            case "launch": {
+                if (current === null) {
+                    return failure("profile_unavailable");
+                }
+                let profile: ShellProfile | Pick<ShellProfile, "command" | "args" | "label"> | undefined;
+                if (request.action === "create") {
+                    profile = current.profiles.find((shell) => shell.id === request.profileId);
+                } else {
+                    const command = await resolveExecutable(
+                        request.executable,
+                        current.env,
+                        AbortSignal.any([operation, AbortSignal.timeout(5000)]),
+                    );
+                    if (command !== null) {
+                        profile = { command, args: [], label: request.label };
+                    }
+                }
+                if (profile === undefined) {
+                    return failure("profile_unavailable");
+                }
+                if (terminals.size >= MAX_MANAGED_TERMINALS) {
+                    return failure("terminal_limit");
+                }
+                const entry = await launch(profile, current.identity.relayOrigin, current.cwd, current.env, operation);
+                const { terminal } = entry;
+                try {
+                    const opened = await open(entry, operation);
+                    current?.sharing.publishManagement();
+                    return opened;
+                } catch (error) {
+                    terminal.terminate();
+                    await terminal.exited;
+                    throw error;
+                }
+            }
+            default:
+                return request satisfies never;
         }
     };
 
@@ -241,9 +375,10 @@ export function createTerminalManager(options: {
                 );
             }
             if (current === null || current.sharing.status().kind === "ended") {
-                const [profiles, screenVideo] = await Promise.all([
+                const [profiles, screenVideo, agentHarnesses] = await Promise.all([
                     detectShellProfiles(process.platform, env, signal),
                     findScreenVideoSource(env, signal),
+                    detectAgentHarnesses(process.platform, env, signal),
                 ]);
                 if (screenVideo !== null) {
                     const hardware = screenVideo.displays.filter(({ encoder }) => encoder !== "x264").length;
@@ -273,7 +408,10 @@ export function createTerminalManager(options: {
                             fileTarget: (target) => resolveFileTarget(target, process.platform, profiles, env),
                             request: async (request, viewer) => {
                                 const operation = AbortSignal.any([viewer, signal]);
-                                const launching = request.action === "create" || request.action === "launch";
+                                const launching =
+                                    request.action === "create" ||
+                                    request.action === "launch" ||
+                                    request.action === "start-agent";
                                 const started = performance.now();
                                 const elapsed = () => Math.round(performance.now() - started);
                                 try {
@@ -311,7 +449,7 @@ export function createTerminalManager(options: {
                         }
                     },
                 });
-                current = { sharing, identity, cwd, env, profiles, screenVideo };
+                current = { sharing, identity, cwd, env, profiles, agentHarnesses, screenVideo };
             }
             const { identity } = current;
             const grant = await createClaytonApi(relayOrigin, fetch).createSharingLink(
@@ -375,4 +513,19 @@ export function createTerminalManager(options: {
             );
         },
     };
+}
+
+function agentSessionEnv(base: Readonly<Record<string, string>>): Record<string, string> {
+    const next: Record<string, string> = {};
+    let term: string | undefined;
+    for (const [key, value] of Object.entries(base)) {
+        if (key.toLowerCase() === "term") {
+            term = value;
+            continue;
+        }
+        next[key] = value;
+    }
+    next["TERM"] =
+        term === undefined || term.trim().length === 0 || term.toLowerCase() === "dumb" ? "xterm-256color" : term;
+    return next;
 }

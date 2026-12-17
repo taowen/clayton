@@ -5,7 +5,7 @@ import { type AgentCatalog, readAgentCatalog } from "./agent-catalog-store.ts";
 import { type HistoryAgent, type HistoryAgentId, historyAgents, selectHistoryReader } from "./history-agents.ts";
 import { readHistoryImage } from "./history-image.ts";
 import { previousHistoryOffset, readHistoryWindow } from "./history-pagination.ts";
-import { groupSessions, type HistorySession, sessionDetails } from "./history-session.ts";
+import { groupSessions, type HistorySession, sameTranscriptPath, sessionDetails } from "./history-session.ts";
 import { lastDialogueId, type TranscriptRow } from "./transcript.ts";
 
 const sessionBatch = 24;
@@ -55,6 +55,12 @@ interface State {
     readonly back: () => void;
     readonly open: () => void;
     readonly openSession: (session: HistorySession) => void;
+    readonly openTranscript: (options: {
+        readonly path: string;
+        readonly project: string | null;
+        readonly title: string;
+        readonly sessionId?: string;
+    }) => void;
     readonly loadMoreSessions: () => void;
     readonly loadOlder: () => Promise<NativeChatOlderPageResult>;
     readonly close: () => void;
@@ -216,6 +222,7 @@ export function createAgentHistoryStore(
             }
         };
         const openSession = async (session: HistorySession, resume: HistoryCursor | null = null) => {
+            stopRequest();
             stopConversation();
             liveCursor = resume;
             const controller = new AbortController();
@@ -272,7 +279,8 @@ export function createAgentHistoryStore(
                     set({
                         phase: {
                             kind: "conversation",
-                            session: listing?.sessions.find(({ path }) => path === session.path) ?? session,
+                            session:
+                                listing?.sessions.find(({ path }) => sameTranscriptPath(path, session.path)) ?? session,
                             rows,
                             offset,
                             older: { kind: "idle" },
@@ -484,6 +492,19 @@ export function createAgentHistoryStore(
             open,
             loadMoreSessions,
             openSession: (session) => void openSession(session),
+            openTranscript: ({ path, project, title, sessionId }) => {
+                const existing = listing?.sessions.find((entry) => sameTranscriptPath(entry.path, path));
+                const name = path.split(/[\\/]/u).at(-1) ?? path;
+                const session: HistorySession = existing ?? {
+                    name,
+                    path,
+                    modified: Date.now(),
+                    project,
+                    title: title.trim().replace(/\s+/gu, " ").slice(0, 120) || `${agent.label} session`,
+                    ...(sessionId === undefined ? {} : { sessionId }),
+                };
+                void openSession(session);
+            },
             loadOlder,
             close,
         };

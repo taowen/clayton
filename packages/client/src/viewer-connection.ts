@@ -260,6 +260,7 @@ export async function connectViewer(options: ViewerConnectionOptions): Promise<V
                 options.onManagement(message);
                 return;
             case "management.opened":
+            case "management.prompt-sent":
             case "management.error":
                 if (state.kind === "live") {
                     options.onManagement?.(message);

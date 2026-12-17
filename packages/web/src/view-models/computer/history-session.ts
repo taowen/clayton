@@ -12,12 +12,13 @@ import { claudeUserMessage, record, textValue } from "./transcript.ts";
 export interface HistorySession extends FileSearchEntry {
     readonly project: string | null;
     readonly title: string;
+    readonly sessionId?: string;
 }
 
 export type ReadHistoryMetadata = (
     records: readonly Record<string, unknown>[],
     entry: FileSearchEntry,
-) => { readonly project: string | null; readonly title: string | null };
+) => { readonly project: string | null; readonly title: string | null; readonly sessionId?: string | null };
 
 export function projectLabel(project: string | null): string {
     return project?.split(/[\\/]/u).filter(Boolean).at(-1) ?? project ?? "Unknown project";
@@ -34,12 +35,34 @@ function promptText(content: unknown): string | null {
     return null;
 }
 
+const CODEX_UUID_PATTERN = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/iu;
+
+export function codexSessionIdFromPath(path: string): string | undefined {
+    return CODEX_UUID_PATTERN.exec(path)?.[1];
+}
+
+export function sameTranscriptPath(left: string | undefined, right: string | undefined): boolean {
+    if (left === undefined || right === undefined) {
+        return false;
+    }
+    const normalize = (value: string) => {
+        const stripped = value.replace(/^\\\\\?\\/u, "");
+        return /^[a-z]:[\\/]/iu.test(stripped) ? stripped.replaceAll("/", "\\").toLowerCase() : stripped;
+    };
+    return normalize(left) === normalize(right);
+}
+
 export function sessionDetails(reader: ReadHistoryMetadata, entry: FileSearchEntry, head: string): HistorySession {
-    const { project, title } = reader(
+    const { project, title, sessionId } = reader(
         Array.from(historyRecords(head), ({ value }) => value),
         entry,
     );
-    return { ...entry, project, title: (title ?? "Untitled session").trim().replace(/\s+/gu, " ").slice(0, 120) };
+    return {
+        ...entry,
+        project,
+        title: (title ?? "Untitled session").trim().replace(/\s+/gu, " ").slice(0, 120),
+        ...(sessionId === undefined || sessionId === null ? {} : { sessionId }),
+    };
 }
 
 export const claudeHistoryMetadata: ReadHistoryMetadata = (records, entry) => {
@@ -79,10 +102,11 @@ export const codeBuddyHistoryMetadata: ReadHistoryMetadata = (records, entry) =>
     return { project: project ?? entry.path.split(/[\\/]/u).at(-2) ?? null, title: title ?? generatedTitle ?? prompt };
 };
 
-export const codexHistoryMetadata: ReadHistoryMetadata = (records) => {
+export const codexHistoryMetadata: ReadHistoryMetadata = (records, entry) => {
     let project: string | null = null;
     let title: string | null = null;
     let prompt: string | null = null;
+    let sessionId: string | null = null;
     for (const value of records) {
         const payload = value["payload"];
         if (!record(payload)) {
@@ -90,6 +114,7 @@ export const codexHistoryMetadata: ReadHistoryMetadata = (records) => {
         }
         if (value["type"] === "session_meta") {
             project ??= textValue(payload["cwd"]);
+            sessionId ??= textValue(payload["id"]) ?? textValue(payload["session_id"]);
         }
         if (value["type"] === "event_msg" && payload["type"] === "user_message") {
             title ??= promptText(payload["message"]);
@@ -98,7 +123,7 @@ export const codexHistoryMetadata: ReadHistoryMetadata = (records) => {
             prompt ??= promptText(payload["content"]);
         }
     }
-    return { project, title: title ?? prompt };
+    return { project, title: title ?? prompt, sessionId: sessionId ?? codexSessionIdFromPath(entry.path) ?? null };
 };
 
 export const grokHistoryMetadata: ReadHistoryMetadata = (records, entry) => {

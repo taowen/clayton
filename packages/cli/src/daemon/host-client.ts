@@ -208,6 +208,7 @@ export async function attachHost(
                     return;
                 case "management.state":
                 case "management.opened":
+                case "management.prompt-sent":
                 case "management.error":
                 case "files.reply":
                 case "files.changed":

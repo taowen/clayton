@@ -1,4 +1,5 @@
 import {
+    type AgentHarnessId,
     ClaytonError,
     connectViewer,
     type FileTarget,
@@ -22,7 +23,8 @@ import { createTerminalStore, type TerminalStore } from "../terminal/terminal-st
 
 import { type AgentCatalog, type AgentCatalogStore, createAgentCatalogStore } from "./agent-catalog-store.ts";
 import { type AgentHistoryStore, createAgentHistoryStore } from "./agent-history-store.ts";
-import { type HistoryAgentId, isHistoryAgent } from "./history-agents.ts";
+import { type HistoryAgentId, historyAgents, isHistoryAgent } from "./history-agents.ts";
+import { sameTranscriptPath } from "./history-session.ts";
 import { createScreenPreviewStore, type ScreenPreviewStore } from "./screen-preview-store.ts";
 import { createSharingStore, type SharingStore } from "./sharing-store.ts";
 import { detectShellChoices, type ShellChoice } from "./shell-profiles.ts";
@@ -85,8 +87,21 @@ type Phase =
               | { readonly kind: "devices"; readonly store: DevicesStore }
               | { readonly kind: "sharing"; readonly store: SharingStore }
               | { readonly kind: "rename"; readonly id: string; readonly problem: string | null }
+              | {
+                    readonly kind: "start-agent";
+                    readonly harness: AgentHarnessId;
+                    readonly pane: WorkspacePaneId;
+                    readonly defaultCwd: string;
+                }
               | { readonly kind: "close"; readonly id: string }
               | null;
+          readonly pendingAgent: {
+              readonly pane: WorkspacePaneId;
+              readonly terminalId: string;
+              readonly harness: AgentHarnessId;
+              readonly cwd: string;
+              readonly prompt: string;
+          } | null;
           readonly problem: string | null;
       };
 
@@ -111,6 +126,20 @@ interface ComputerState {
     readonly showDevices: () => void;
     readonly showSharing: () => void;
     readonly showProfiles: (pane: WorkspacePaneId) => void;
+    readonly showStartAgent: (pane: WorkspacePaneId, harness: AgentHarnessId, defaultCwd?: string) => void;
+    readonly startAgent: (
+        pane: WorkspacePaneId,
+        options: {
+            readonly harness: AgentHarnessId;
+            readonly cwd: string;
+            readonly prompt: string;
+            readonly sessionId?: string;
+            readonly transcriptPath?: string;
+        },
+    ) => void;
+    readonly sendAgentPrompt: (terminalId: string, prompt: string) => void;
+    readonly stopAgent: (terminalId: string) => void;
+    readonly openAgentChat: (pane: WorkspacePaneId, terminalId: string) => void;
     readonly startRename: (id: string) => void;
     readonly saveName: (name: string) => void;
     readonly confirmClose: (id: string) => void;
@@ -124,6 +153,18 @@ const messages: Readonly<Record<ManagementErrorCode, string>> = {
     terminal_limit: "Close a terminal before opening another.",
     operation_failed: "Clayton could not complete this action. Try again.",
 };
+
+function managementErrorMessage(operation: ManagementRequest | null, code: ManagementErrorCode): string {
+    if (code === "profile_unavailable") {
+        if (operation?.action === "start-agent") {
+            return "Could not start the agent session. Check that the directory exists and the agent is available.";
+        }
+        if (operation?.action === "send-agent-prompt") {
+            return "This terminal is not a managed agent session.";
+        }
+    }
+    return messages[code];
+}
 
 const CONNECTION_TIMEOUT = 20_000;
 const RETRY_DELAYS = [0, 500, 1_000, 2_000, 5_000, 10_000] as const;
@@ -275,6 +316,35 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
             application.deviceAccess.removeManagement(computerId);
             fail("Computer access has ended. Open a new link from the host.");
         };
+        const openBoundTranscript = (
+            paneId: WorkspacePaneId,
+            harness: AgentHarnessId,
+            target: {
+                readonly path: string;
+                readonly cwd: string;
+                readonly title: string;
+                readonly sessionId?: string;
+            },
+        ) => {
+            const after = get().phase;
+            if (after.kind !== "ready") {
+                return;
+            }
+            const pane = after.panes[paneId];
+            if (pane.kind !== harness) {
+                return;
+            }
+            const currentConv = pane.store.getState().phase;
+            if (currentConv.kind === "conversation" && sameTranscriptPath(currentConv.session.path, target.path)) {
+                return;
+            }
+            pane.store.getState().openTranscript({
+                path: target.path,
+                project: target.cwd,
+                title: target.title,
+                ...(target.sessionId === undefined ? {} : { sessionId: target.sessionId }),
+            });
+        };
         const activate = (id: string) => {
             const phase = get().phase;
             if (phase.kind !== "ready" || !phase.list.terminals.some((terminal) => terminal.id === id)) {
@@ -312,6 +382,7 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
                                 },
                                 operation: null,
                                 dialog: null,
+                                pendingAgent: null,
                                 problem: null,
                             },
                         });
@@ -338,21 +409,58 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
                     if (finished) {
                         clearTimer();
                     }
+                    let pendingAgent = phase.pendingAgent;
+                    let boundTarget: {
+                        readonly pane: WorkspacePaneId;
+                        readonly harness: AgentHarnessId;
+                        readonly path: string;
+                        readonly cwd: string;
+                        readonly title: string;
+                        readonly sessionId?: string;
+                    } | null = null;
+                    if (pendingAgent !== null) {
+                        const matched = message.state.terminals.find(({ id }) => id === pendingAgent?.terminalId);
+                        if (matched === undefined) {
+                            pendingAgent = null;
+                        } else if (matched.agentSession?.transcriptPath !== undefined) {
+                            boundTarget = {
+                                pane: pendingAgent.pane,
+                                harness: pendingAgent.harness,
+                                path: matched.agentSession.transcriptPath,
+                                cwd: matched.agentSession.cwd,
+                                title: pendingAgent.prompt,
+                                ...(matched.agentSession.sessionId === undefined
+                                    ? {}
+                                    : { sessionId: matched.agentSession.sessionId }),
+                            };
+                            pendingAgent = null;
+                        }
+                    }
                     set({
                         phase: {
                             ...phase,
                             link: "connected",
                             list: withTerminalNames(message.state),
                             selected,
+                            pendingAgent,
                             operation: finished ? null : phase.operation,
                         },
                     });
+                    if (boundTarget !== null) {
+                        openBoundTranscript(boundTarget.pane, boundTarget.harness, boundTarget);
+                    }
                     return;
                 }
                 case "management.opened": {
-                    if (phase.kind !== "ready" || phase.operation === null || phase.operation.action === "close") {
+                    if (
+                        phase.kind !== "ready" ||
+                        phase.operation === null ||
+                        phase.operation.action === "close" ||
+                        phase.operation.action === "send-agent-prompt"
+                    ) {
                         return;
                     }
+                    const operation = phase.operation;
                     const device = await application.api.joinDevice(
                         message.terminalId,
                         {
@@ -361,16 +469,64 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
                         },
                         signal,
                     );
-                    if (!signal.aborted) {
-                        children.set(message.terminalId, { ...device, encryptionSecret: message.encryptionSecret });
+                    if (signal.aborted) {
+                        return;
+                    }
+                    children.set(message.terminalId, { ...device, encryptionSecret: message.encryptionSecret });
+                    if (operation.action !== "start-agent") {
                         activate(message.terminalId);
+                        return;
+                    }
+                    clearTimer();
+                    setPane(targetPane, operation.harness);
+                    const current = get().phase;
+                    if (current.kind !== "ready") {
+                        return;
+                    }
+                    const live = current.list.terminals.find(({ id }) => id === message.terminalId);
+                    const transcriptPath = operation.transcriptPath ?? live?.agentSession?.transcriptPath;
+                    const sessionId = operation.sessionId ?? live?.agentSession?.sessionId;
+                    if (transcriptPath !== undefined) {
+                        set({ phase: { ...current, operation: null, pendingAgent: null } });
+                        openBoundTranscript(targetPane, operation.harness, {
+                            path: transcriptPath,
+                            cwd: operation.cwd,
+                            title: operation.prompt,
+                            ...(sessionId === undefined ? {} : { sessionId }),
+                        });
+                    } else {
+                        set({
+                            phase: {
+                                ...current,
+                                operation: null,
+                                pendingAgent: {
+                                    pane: targetPane,
+                                    terminalId: message.terminalId,
+                                    harness: operation.harness,
+                                    cwd: operation.cwd,
+                                    prompt: operation.prompt,
+                                },
+                            },
+                        });
                     }
                     return;
                 }
+                case "management.prompt-sent":
+                    if (phase.kind === "ready" && phase.operation?.action === "send-agent-prompt") {
+                        clearTimer();
+                        set({ phase: { ...phase, operation: null } });
+                    }
+                    return;
                 case "management.error":
                     clearTimer();
                     if (phase.kind === "ready") {
-                        set({ phase: { ...phase, operation: null, problem: messages[message.code] } });
+                        set({
+                            phase: {
+                                ...phase,
+                                operation: null,
+                                problem: managementErrorMessage(phase.operation, message.code),
+                            },
+                        });
                     }
                     return;
                 default:
@@ -600,6 +756,11 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
                 const match = phase.kind === "unsupported" ? undefined : phase.found.find((agent) => agent.id === id);
                 if (match !== undefined) {
                     setPane(pane, id, { catalog: match.catalog });
+                    return;
+                }
+                const current = get().phase;
+                if (current.kind === "ready" && current.list.agentHarnesses?.some((harness) => harness.id === id)) {
+                    setPane(pane, id);
                 }
             },
             open: () => {
@@ -722,6 +883,75 @@ export function createTerminalManagementStore(application: ClaytonApplication, c
                         }
                     },
                 );
+            },
+            showStartAgent: (pane, harness, defaultCwd) => {
+                const phase = get().phase;
+                if (phase.kind !== "ready" || phase.operation !== null) {
+                    return;
+                }
+                showDialog({
+                    kind: "start-agent",
+                    harness,
+                    pane,
+                    defaultCwd: defaultCwd ?? phase.list.fileExplorerRoot ?? phase.list.fileHome ?? "",
+                });
+            },
+            startAgent: (pane, options) => {
+                get().run(
+                    {
+                        action: "start-agent",
+                        harness: options.harness,
+                        cwd: options.cwd,
+                        prompt: options.prompt,
+                        ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
+                        ...(options.transcriptPath === undefined ? {} : { transcriptPath: options.transcriptPath }),
+                    },
+                    pane,
+                );
+            },
+            sendAgentPrompt: (terminalId, prompt) => {
+                get().run({ action: "send-agent-prompt", terminalId, prompt });
+            },
+            stopAgent: (terminalId) => {
+                get().run({ action: "close", terminalId });
+            },
+            openAgentChat: (pane, terminalId) => {
+                const phase = get().phase;
+                if (phase.kind !== "ready") {
+                    return;
+                }
+                const terminal = phase.list.terminals.find(({ id }) => id === terminalId);
+                const session = terminal?.agentSession;
+                if (session === undefined) {
+                    return;
+                }
+                setPane(pane, session.harness);
+                const after = get().phase;
+                if (after.kind !== "ready") {
+                    return;
+                }
+                const fallbackTitle = terminal?.label ?? `${historyAgents[session.harness].label} session`;
+                if (session.transcriptPath !== undefined) {
+                    openBoundTranscript(pane, session.harness, {
+                        path: session.transcriptPath,
+                        cwd: session.cwd,
+                        title: fallbackTitle,
+                        ...(session.sessionId === undefined ? {} : { sessionId: session.sessionId }),
+                    });
+                } else {
+                    set({
+                        phase: {
+                            ...after,
+                            pendingAgent: {
+                                pane,
+                                terminalId,
+                                harness: session.harness,
+                                cwd: session.cwd,
+                                prompt: fallbackTitle,
+                            },
+                        },
+                    });
+                }
             },
             startRename: (id) => showDialog({ kind: "rename", id, problem: null }),
             saveName: (name) => {

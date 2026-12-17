@@ -1,9 +1,17 @@
-import { ArrowLeft, ChevronRight, Folder, MessageSquare } from "lucide-react";
+import type { ManagementState } from "@clayton/client";
+import { ArrowLeft, ChevronRight, Folder, MessageSquare, Plus, Square, SquareTerminal } from "lucide-react";
 import { lazy, Suspense } from "react";
 import { useStore } from "zustand";
+import { AgentPromptComposer } from "../../components/computer/agent-prompt-composer.tsx";
+import { RunningAgentList } from "../../components/computer/running-agent-list.tsx";
 import { TranscriptAssets } from "../../components/history/transcript-assets.tsx";
+import { Button } from "../../components/ui/button.tsx";
 import type { AgentHistoryStore } from "../../view-models/computer/agent-history-store.ts";
-import { projectLabel } from "../../view-models/computer/history-session.ts";
+import {
+    codexSessionIdFromPath,
+    projectLabel,
+    sameTranscriptPath,
+} from "../../view-models/computer/history-session.ts";
 
 const SavedTranscript = lazy(() =>
     import("../../components/history/saved-transcript.tsx").then((module) => ({ default: module.SavedTranscript })),
@@ -15,15 +23,88 @@ const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", tim
 
 export function AgentHistoryPanel({
     store,
+    canStart = false,
+    runningSessions = [],
+    pendingSession = null,
+    pending = false,
     onRevealFile,
+    onNewSession,
+    onOpenRunning,
+    onOpenTerminal,
+    onStopSession,
+    onSendPrompt,
+    onResumeSession,
 }: {
     readonly store: AgentHistoryStore;
+    readonly canStart?: boolean;
+    readonly runningSessions?: readonly ManagementState["terminals"][number][];
+    readonly pendingSession?: { readonly terminalId: string; readonly cwd: string; readonly prompt: string } | null;
+    readonly pending?: boolean;
     readonly onRevealFile: (path: string) => void;
+    readonly onNewSession?: () => void;
+    readonly onOpenRunning?: (terminalId: string) => void;
+    readonly onOpenTerminal?: (terminalId: string) => void;
+    readonly onStopSession?: (terminalId: string) => void;
+    readonly onSendPrompt?: (terminalId: string, prompt: string) => void;
+    readonly onResumeSession?: (options: {
+        readonly cwd: string;
+        readonly sessionId: string;
+        readonly transcriptPath: string;
+        readonly prompt: string;
+    }) => void;
 }) {
     const phase = useStore(store, (state) => state.phase);
     const { agentLabel, back, loadMoreSessions, openSession, loadOlder, copyText, readImage } = store.getState();
+
+    const conversationSessionId =
+        phase.kind === "conversation"
+            ? (phase.session.sessionId ?? codexSessionIdFromPath(phase.session.path))
+            : undefined;
+    const activeTerminal =
+        phase.kind !== "conversation"
+            ? undefined
+            : runningSessions.find(
+                  (terminal) =>
+                      sameTranscriptPath(terminal.agentSession?.transcriptPath, phase.session.path) ||
+                      (terminal.agentSession?.sessionId !== undefined &&
+                          terminal.agentSession.sessionId === conversationSessionId),
+              );
+    const resumeCwd = phase.kind === "conversation" ? phase.session.project : null;
+
     return (
         <section aria-label={`${agentLabel} history`} className="flex h-full min-h-0 flex-col bg-background">
+            {pendingSession !== null && (
+                <div
+                    role="status"
+                    className="flex shrink-0 items-center justify-between gap-2 border-b border-black/[0.06] bg-fill-1 px-3 py-2 text-13"
+                >
+                    <span className="min-w-0 truncate text-foreground">
+                        Starting {agentLabel} session in {projectLabel(pendingSession.cwd)}&hellip;
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1">
+                        {onOpenTerminal !== undefined && (
+                            <Button
+                                variant="secondary"
+                                disabled={pending}
+                                onClick={() => onOpenTerminal(pendingSession.terminalId)}
+                            >
+                                <SquareTerminal aria-hidden="true" className="size-4" />
+                                Terminal
+                            </Button>
+                        )}
+                        {onStopSession !== undefined && (
+                            <Button
+                                variant="danger"
+                                disabled={pending}
+                                onClick={() => onStopSession(pendingSession.terminalId)}
+                            >
+                                <Square aria-hidden="true" className="size-4" />
+                                Stop
+                            </Button>
+                        )}
+                    </div>
+                </div>
+            )}
             {phase.kind === "unsupported" && (
                 <p className="p-4 text-13 text-text-2">Update Clayton on this computer to browse agent history.</p>
             )}
@@ -39,6 +120,27 @@ export function AgentHistoryPanel({
             )}
             {phase.kind === "sessions" && (
                 <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-2 py-3">
+                    {canStart && onNewSession !== undefined && (
+                        <div className="flex items-center justify-between gap-2 px-1">
+                            <span className="px-2 text-12 font-medium text-text-3">{agentLabel} sessions</span>
+                            <Button variant="secondary" disabled={pending} onClick={onNewSession}>
+                                <Plus aria-hidden="true" className="size-4" />
+                                New session
+                            </Button>
+                        </div>
+                    )}
+                    {runningSessions.length > 0 && (
+                        <div className="space-y-1 px-1">
+                            <div className="px-2 text-12 font-medium text-success">Running</div>
+                            <RunningAgentList
+                                sessions={runningSessions}
+                                pending={pending}
+                                {...(onOpenRunning === undefined ? {} : { onOpenSession: onOpenRunning })}
+                                {...(onOpenTerminal === undefined ? {} : { onOpenTerminal })}
+                                {...(onStopSession === undefined ? {} : { onStopSession })}
+                            />
+                        </div>
+                    )}
                     {phase.pendingTitles.size > 0 && (
                         <p role="status" className="px-3 text-12 text-text-3">
                             Reading session titles...
@@ -118,14 +220,45 @@ export function AgentHistoryPanel({
                                 <span className="truncate" title={phase.session.project ?? undefined}>
                                     {projectLabel(phase.session.project)}
                                 </span>
-                                {phase.following && (
+                                {activeTerminal !== undefined ? (
                                     <span className="inline-flex items-center gap-1 font-medium text-success">
                                         <span className="size-1.5 rounded-full bg-current" />
-                                        Live
+                                        Running
                                     </span>
+                                ) : (
+                                    phase.following && (
+                                        <span className="inline-flex items-center gap-1 font-medium text-success">
+                                            <span className="size-1.5 rounded-full bg-current" />
+                                            Live
+                                        </span>
+                                    )
                                 )}
                             </div>
                         </div>
+                        {activeTerminal !== undefined && (
+                            <div className="flex shrink-0 items-center gap-1">
+                                {onOpenTerminal !== undefined && (
+                                    <Button
+                                        variant="secondary"
+                                        disabled={pending}
+                                        onClick={() => onOpenTerminal(activeTerminal.id)}
+                                    >
+                                        <SquareTerminal aria-hidden="true" className="size-4" />
+                                        Terminal
+                                    </Button>
+                                )}
+                                {onStopSession !== undefined && (
+                                    <Button
+                                        variant="danger"
+                                        disabled={pending}
+                                        onClick={() => onStopSession(activeTerminal.id)}
+                                    >
+                                        <Square aria-hidden="true" className="size-4" />
+                                        Stop
+                                    </Button>
+                                )}
+                            </div>
+                        )}
                     </div>
                     {phase.older.kind === "failed" && (
                         <p role="alert" className="px-4 py-2 text-13 text-warning-ink">
@@ -161,6 +294,33 @@ export function AgentHistoryPanel({
                             />
                         </TranscriptAssets.Provider>
                     </Suspense>
+                    {activeTerminal !== undefined && onSendPrompt !== undefined ? (
+                        <AgentPromptComposer
+                            label={`Prompt for ${agentLabel}`}
+                            placeholder={`Send a prompt to ${agentLabel}…`}
+                            submitLabel="Send"
+                            pending={pending}
+                            onSend={(prompt) => onSendPrompt(activeTerminal.id, prompt)}
+                        />
+                    ) : canStart &&
+                      resumeCwd !== null &&
+                      conversationSessionId !== undefined &&
+                      onResumeSession !== undefined ? (
+                        <AgentPromptComposer
+                            label={`Resume ${agentLabel} prompt`}
+                            placeholder={`Send a prompt to resume this ${agentLabel} session…`}
+                            submitLabel="Resume"
+                            pending={pending}
+                            onSend={(prompt) =>
+                                onResumeSession({
+                                    cwd: resumeCwd,
+                                    sessionId: conversationSessionId,
+                                    transcriptPath: phase.session.path,
+                                    prompt,
+                                })
+                            }
+                        />
+                    ) : null}
                 </>
             )}
         </section>

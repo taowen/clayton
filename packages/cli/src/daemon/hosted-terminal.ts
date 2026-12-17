@@ -37,6 +37,7 @@ export interface HostedTerminal {
     readonly attach: (socket: Socket, size: TerminalSize) => (line: unknown) => void;
     /** Resolves with the program's exit code once it exited and viewers were told. */
     readonly exited: Promise<number>;
+    readonly sendInput: (data: string) => void;
     readonly terminate: () => void;
 }
 
@@ -176,6 +177,10 @@ export function startHostedTerminal(options: {
                         return parsed.output satisfies never;
                 }
             };
+        },
+        sendInput: (data) => {
+            checkRunning();
+            session.sendInput(data);
         },
         exited,
         terminate: () => {

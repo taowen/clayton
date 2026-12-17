@@ -1,6 +1,18 @@
 import type { ManagementState } from "@clayton/client";
-import { Keyboard, type LucideIcon, Pencil, Plus, Share2, SquareTerminal, X } from "lucide-react";
+import {
+    Bot,
+    Keyboard,
+    type LucideIcon,
+    MessageSquare,
+    Pencil,
+    Plus,
+    Share2,
+    Square,
+    SquareTerminal,
+    X,
+} from "lucide-react";
 import { useStore } from "zustand";
+import { StartAgentForm } from "../../components/computer/start-agent-form.tsx";
 import { NameForm } from "../../components/terminal/name-form.tsx";
 import { Alert } from "../../components/ui/alert.tsx";
 import { Button, iconButtonClassName } from "../../components/ui/button.tsx";
@@ -42,6 +54,11 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
         openScreen,
         showList,
         showProfiles,
+        showStartAgent,
+        startAgent,
+        sendAgentPrompt,
+        stopAgent,
+        openAgentChat,
         navigation,
         showDevices,
         showSharing,
@@ -67,6 +84,8 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
     const reconnecting = phase.link === "reconnecting";
     const fileOptions = workspaceFileOptions(phase.list);
     const pending = reconnecting || phase.operation !== null;
+    const agentHarnesses = phase.list.agentHarnesses ?? [];
+    const agentTerminals = phase.list.terminals.filter((terminal) => terminal.agentSession !== undefined);
     const terminalOptions = phase.list.terminals.map(({ id, label }) => ({ id, label, value: `terminal:${id}` }));
     const screens = phase.list.screens ?? [];
     const screenPickerOnHost = phase.list.screenPickerOnHost === true;
@@ -75,12 +94,28 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
     const closeTarget = phase.list.terminals.find(({ id }) => id === closing);
     const renaming = phase.dialog?.kind === "rename" ? phase.dialog : null;
     const renameTarget = phase.list.terminals.find(({ id }) => id === renaming?.id);
+    const startingAgent = phase.dialog?.kind === "start-agent" ? phase.dialog : null;
+    const startingHarness =
+        startingAgent === null ? undefined : agentHarnesses.find(({ id }) => id === startingAgent.harness);
+
     const paneContent = (id: WorkspacePaneId, pane: WorkspacePane, narrow: boolean) => {
         if (pane.kind === "files") {
             return <FileExplorer store={pane.store} />;
         }
         if (pane.kind === "agents") {
-            return <AgentCatalogPanel store={pane.store} onSelect={(agent) => openAgent(id, agent)} />;
+            return (
+                <AgentCatalogPanel
+                    store={pane.store}
+                    agentHarnesses={agentHarnesses}
+                    runningSessions={agentTerminals}
+                    pending={pending}
+                    onSelect={(agent) => openAgent(id, agent)}
+                    onStartAgent={(harness) => showStartAgent(id, harness)}
+                    onOpenRunning={(terminalId) => openAgentChat(id, terminalId)}
+                    onOpenTerminal={(terminalId) => openTerminal(id, terminalId)}
+                    onStopSession={stopAgent}
+                />
+            );
         }
         if (pane.kind === "screen") {
             return (
@@ -96,7 +131,37 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
             );
         }
         if (pane.kind !== "terminals") {
-            return <AgentHistoryPanel store={pane.store} onRevealFile={(path) => revealFile(id, path)} />;
+            const harness = agentHarnesses.find((item) => item.id === pane.kind);
+            const matchingRunning = agentTerminals.filter((terminal) => terminal.agentSession?.harness === pane.kind);
+            const matchingPending =
+                phase.pendingAgent !== null && phase.pendingAgent.harness === pane.kind ? phase.pendingAgent : null;
+            return (
+                <AgentHistoryPanel
+                    store={pane.store}
+                    canStart={harness !== undefined}
+                    runningSessions={matchingRunning}
+                    pendingSession={matchingPending}
+                    pending={pending}
+                    onRevealFile={(path) => revealFile(id, path)}
+                    onOpenRunning={(terminalId) => openAgentChat(id, terminalId)}
+                    onOpenTerminal={(terminalId) => openTerminal(id, terminalId)}
+                    onStopSession={stopAgent}
+                    onSendPrompt={sendAgentPrompt}
+                    {...(harness === undefined
+                        ? {}
+                        : {
+                              onNewSession: () => showStartAgent(id, harness.id),
+                              onResumeSession: (options) =>
+                                  startAgent(id, {
+                                      harness: harness.id,
+                                      cwd: options.cwd,
+                                      sessionId: options.sessionId,
+                                      transcriptPath: options.transcriptPath,
+                                      prompt: options.prompt,
+                                  }),
+                          })}
+                />
+            );
         }
         const selected = phase.selected[id];
         if (selected === null) {
@@ -106,21 +171,50 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
                     pending={pending}
                     onNew={narrow ? () => showProfiles(id) : null}
                     onSelect={(terminalId) => openTerminal(id, terminalId)}
+                    onOpenChat={(terminalId) => openAgentChat(id, terminalId)}
                     onRename={startRename}
                     onClose={confirmClose}
+                    onStopAgent={stopAgent}
                 />
             );
         }
+        const selectedMeta = phase.list.terminals.find(({ id: terminalId }) => terminalId === selected.id);
         return (
-            <TerminalPage
-                key={selected.id}
-                store={selected.store}
-                presentation={{
-                    kind: "embedded",
-                    onReconnect: () => openTerminal(id, selected.id),
-                    inputInSheet: narrow,
-                }}
-            />
+            <div className="flex h-full min-h-0 flex-col">
+                {selectedMeta?.agentSession !== undefined && (
+                    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-black/[0.06] bg-fill-1 px-3 py-1.5 text-12">
+                        <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                            <Bot aria-hidden="true" className="size-3.5 shrink-0 text-success" />
+                            <span className="truncate">Agent session · {selectedMeta.label}</span>
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1">
+                            <Button
+                                variant="secondary"
+                                disabled={pending}
+                                onClick={() => openAgentChat(id, selected.id)}
+                            >
+                                <MessageSquare aria-hidden="true" className="size-3.5" />
+                                Chat
+                            </Button>
+                            <Button variant="danger" disabled={pending} onClick={() => stopAgent(selected.id)}>
+                                <Square aria-hidden="true" className="size-3.5" />
+                                Stop
+                            </Button>
+                        </div>
+                    </div>
+                )}
+                <div className="min-h-0 flex-1">
+                    <TerminalPage
+                        key={selected.id}
+                        store={selected.store}
+                        presentation={{
+                            kind: "embedded",
+                            onReconnect: () => openTerminal(id, selected.id),
+                            inputInSheet: narrow,
+                        }}
+                    />
+                </div>
+            </div>
         );
     };
     const computerMenu = (compact: boolean) => (
@@ -338,6 +432,27 @@ export function ComputerPage({ store }: { readonly store: TerminalManagementStor
                             />
                         </Dialog>
                     )}
+                    {startingAgent === null || startingHarness === undefined ? null : (
+                        <Dialog
+                            title={`New ${startingHarness.label} session`}
+                            description="Start a managed agent session in a directory on this computer."
+                            onClose={dismissDialog}
+                        >
+                            <StartAgentForm
+                                harnessLabel={startingHarness.label}
+                                defaultCwd={startingAgent.defaultCwd}
+                                pending={pending}
+                                onStart={({ cwd, prompt }) =>
+                                    startAgent(startingAgent.pane, {
+                                        harness: startingAgent.harness,
+                                        cwd,
+                                        prompt,
+                                    })
+                                }
+                                onCancel={dismissDialog}
+                            />
+                        </Dialog>
+                    )}
                     <RenameComputerDialog navigation={navigation} />
                     {phase.dialog?.kind === "devices" ? (
                         <DevicesDialog store={phase.dialog.store} onClose={dismissDialog} />
@@ -437,8 +552,10 @@ function TerminalList({
     terminals,
     pending,
     onSelect,
+    onOpenChat,
     onRename,
     onClose,
+    onStopAgent,
     onNew,
 }: {
     readonly terminals: ManagementState["terminals"];
@@ -446,9 +563,13 @@ function TerminalList({
     /** Where the pane has no header, the list itself offers a new terminal. */
     readonly onNew: (() => void) | null;
     readonly onSelect: (id: string) => void;
+    readonly onOpenChat: (id: string) => void;
     readonly onRename: (id: string) => void;
     readonly onClose: (id: string) => void;
+    readonly onStopAgent: (id: string) => void;
 }) {
+    const shellTerminals = terminals.filter((terminal) => terminal.agentSession === undefined);
+    const agentTerminals = terminals.filter((terminal) => terminal.agentSession !== undefined);
     return (
         <div className="h-full overflow-auto px-2 py-2">
             {onNew === null ? null : (
@@ -461,31 +582,75 @@ function TerminalList({
                 </div>
             )}
             {terminals.length === 0 ? <p className="px-3 py-4 text-13 text-text-3">No terminals yet.</p> : null}
-            <nav aria-label="Terminals" className="space-y-0.5">
-                {terminals.map(({ id, label }) => (
-                    <div
-                        key={id}
-                        className="group/row flex min-w-0 items-center gap-0.5 rounded-[16px] pr-1 transition-colors duration-150 hover:bg-fill-2"
-                    >
-                        <button
-                            type="button"
-                            className="flex min-h-10 min-w-0 flex-1 items-center gap-2.5 rounded-[16px] px-3 text-left text-14 font-medium text-text-2 outline-none group-hover/row:text-foreground disabled:opacity-50 pointer-coarse:min-h-11"
-                            disabled={pending}
-                            title={label}
-                            onClick={() => onSelect(id)}
-                        >
-                            <SquareTerminal aria-hidden="true" className="size-4 shrink-0 text-text-3" />
-                            <span className="truncate">{label}</span>
-                        </button>
-                        <TerminalAction label={`Rename ${label}`} icon={Pencil} onClick={() => onRename(id)} />
-                        <TerminalAction
-                            label={`Close ${label}`}
-                            icon={X}
-                            disabled={pending}
-                            onClick={() => onClose(id)}
-                        />
+            <nav aria-label="Terminals" className="space-y-3">
+                {agentTerminals.length > 0 && (
+                    <div className="space-y-0.5">
+                        <div className="px-3 pb-0.5 text-12 font-medium text-text-3">Agent sessions</div>
+                        {agentTerminals.map(({ id, label }) => (
+                            <div
+                                key={id}
+                                className="group/row flex min-w-0 items-center gap-0.5 rounded-[16px] pr-1 transition-colors duration-150 hover:bg-fill-2"
+                            >
+                                <button
+                                    type="button"
+                                    className="flex min-h-10 min-w-0 flex-1 items-center gap-2.5 rounded-[16px] px-3 text-left text-14 font-medium text-text-2 outline-none group-hover/row:text-foreground disabled:opacity-50 pointer-coarse:min-h-11"
+                                    disabled={pending}
+                                    title={label}
+                                    onClick={() => onSelect(id)}
+                                >
+                                    <Bot aria-hidden="true" className="size-4 shrink-0 text-success" />
+                                    <span className="truncate">{label}</span>
+                                    <span className="shrink-0 rounded-full bg-fill-2 px-2 py-0.5 text-11 font-medium text-text-3">
+                                        Agent
+                                    </span>
+                                </button>
+                                <TerminalAction
+                                    label={`Open chat for ${label}`}
+                                    icon={MessageSquare}
+                                    disabled={pending}
+                                    onClick={() => onOpenChat(id)}
+                                />
+                                <TerminalAction
+                                    label={`Stop ${label}`}
+                                    icon={Square}
+                                    disabled={pending}
+                                    onClick={() => onStopAgent(id)}
+                                />
+                            </div>
+                        ))}
                     </div>
-                ))}
+                )}
+                {shellTerminals.length > 0 && (
+                    <div className="space-y-0.5">
+                        {agentTerminals.length > 0 && (
+                            <div className="px-3 pb-0.5 text-12 font-medium text-text-3">Shells</div>
+                        )}
+                        {shellTerminals.map(({ id, label }) => (
+                            <div
+                                key={id}
+                                className="group/row flex min-w-0 items-center gap-0.5 rounded-[16px] pr-1 transition-colors duration-150 hover:bg-fill-2"
+                            >
+                                <button
+                                    type="button"
+                                    className="flex min-h-10 min-w-0 flex-1 items-center gap-2.5 rounded-[16px] px-3 text-left text-14 font-medium text-text-2 outline-none group-hover/row:text-foreground disabled:opacity-50 pointer-coarse:min-h-11"
+                                    disabled={pending}
+                                    title={label}
+                                    onClick={() => onSelect(id)}
+                                >
+                                    <SquareTerminal aria-hidden="true" className="size-4 shrink-0 text-text-3" />
+                                    <span className="truncate">{label}</span>
+                                </button>
+                                <TerminalAction label={`Rename ${label}`} icon={Pencil} onClick={() => onRename(id)} />
+                                <TerminalAction
+                                    label={`Close ${label}`}
+                                    icon={X}
+                                    disabled={pending}
+                                    onClick={() => onClose(id)}
+                                />
+                            </div>
+                        ))}
+                    </div>
+                )}
             </nav>
         </div>
     );

@@ -18,6 +18,7 @@ import {
     temporaryStateDirectory,
     testShell,
     testShells,
+    writeFakeCodexHarness,
 } from "@clayton/test-support";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import type * as Helper from "../src/index.ts";
@@ -719,3 +720,105 @@ function runSum(session: Helper.ComputerTerminal, marker: string, answer: number
         waitFor: { text: `${marker}-${answer}` },
     });
 }
+
+test("Given a computer with a managed Codex harness, When an agent starts, prompts, stops, and resumes a session, Then managed agent sessions are distinguished from shells and bound to their rollout", async () => {
+    await using host = await temporaryStateDirectory();
+    await using workspace = await temporaryStateDirectory();
+    const codexHome = join(workspace.path, ".codex");
+    const project = join(workspace.path, "project");
+    await mkdir(project, { recursive: true });
+    const fakeCodex = await writeFakeCodexHarness(workspace.path);
+
+    try {
+        const link = await startComputer(relay.origin, host, {
+            ...process.env,
+            CODEX_HOME: codexHome,
+            CLAYTON_TEST_CODEX_EXECUTABLE: fakeCodex,
+        });
+        await using computer = await helper.openComputer({ link: link.href });
+        expect(computer.list().agentHarnesses).toEqual([{ id: "codex", label: "Codex" }]);
+
+        await using shell = await computer.createTerminal(shellProfile);
+        await using agent = await computer.startAgent({
+            harness: "codex",
+            cwd: project,
+            prompt: "First agent task",
+        });
+
+        // Wait for automatic rollout binding while verifying normal shell stays distinct.
+        let bound: { readonly sessionId: string; readonly transcriptPath: string } | null = null;
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+            const listed = computer.list().terminals;
+            const shellEntry = listed.find(({ id }) => id === shell.terminalId);
+            const agentEntry = listed.find(({ id }) => id === agent.terminalId);
+            expect(shellEntry?.agentSession).toBeUndefined();
+            if (
+                agentEntry?.agentSession?.sessionId !== undefined &&
+                agentEntry.agentSession.transcriptPath !== undefined
+            ) {
+                bound = {
+                    sessionId: agentEntry.agentSession.sessionId,
+                    transcriptPath: agentEntry.agentSession.transcriptPath,
+                };
+                break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        if (bound === null) {
+            throw new Error("Expected the managed Codex session to bind its rollout file");
+        }
+
+        // Sending an agent prompt to a normal shell terminal is rejected.
+        await expect(computer.sendAgentPrompt(shell.terminalId, "Should fail")).rejects.toMatchObject({
+            code: "profile_unavailable",
+        });
+
+        // Follow-up prompt (including newline) is delivered to the running agent session.
+        await computer.sendAgentPrompt(agent.terminalId, "Second line one\nSecond line two");
+        const followUpDeadline = Date.now() + 10_000;
+        let transcript = "";
+        while (Date.now() < followUpDeadline) {
+            transcript = await readFile(bound.transcriptPath, "utf8");
+            if (transcript.includes("Follow-up reply: Second line one\\nSecond line two")) {
+                break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        expect(transcript).toContain("Fake Codex reply: First agent task");
+        expect(transcript).toContain("Follow-up reply: Second line one\\nSecond line two");
+
+        // Stopping kills the agent session while leaving the normal shell running.
+        await computer.endTerminal(agent.terminalId);
+        expect(computer.list().terminals.map(({ id }) => id)).toEqual([shell.terminalId]);
+
+        // Resuming starts a new managed session bound immediately to the same rollout.
+        await using resumed = await computer.startAgent({
+            harness: "codex",
+            cwd: project,
+            sessionId: bound.sessionId,
+            transcriptPath: bound.transcriptPath,
+            prompt: "Third resumed task",
+        });
+        const resumedEntry = computer.list().terminals.find(({ id }) => id === resumed.terminalId);
+        expect(resumedEntry?.agentSession).toMatchObject({
+            harness: "codex",
+            cwd: project,
+            sessionId: bound.sessionId,
+            transcriptPath: bound.transcriptPath,
+        });
+        const resumeDeadline = Date.now() + 10_000;
+        while (Date.now() < resumeDeadline) {
+            transcript = await readFile(bound.transcriptPath, "utf8");
+            if (transcript.includes("Resumed reply: Third resumed task")) {
+                break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        expect(transcript).toContain("Resumed reply: Third resumed task");
+        await computer.endTerminal(resumed.terminalId);
+        await computer.endTerminal(shell.terminalId);
+    } finally {
+        await runClayton(["stop"], host.path);
+    }
+}, 30_000);
