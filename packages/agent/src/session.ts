@@ -39,7 +39,7 @@ export interface Session extends AsyncDisposable {
     ) => Promise<string>;
     /**
      * Runs a script in a child process of the terminal's shell and returns its exit code and complete output, without
-     * quoting: PowerShell in PowerShell and Command Prompt terminals, sh in sh, bash and zsh terminals.
+     * quoting: PowerShell in PowerShell and Command Prompt terminals, sh in sh, bash, zsh and WSL terminals.
      */
     readonly run: (options: RunOptions) => Promise<RunResult>;
     /** Sends what is still queued, then closes the connection. Closing again does nothing. */

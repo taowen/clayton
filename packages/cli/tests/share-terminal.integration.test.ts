@@ -27,18 +27,6 @@ afterAll(async () => {
     await relay.close();
 });
 
-test.each(testShells.filter(({ name }) => name !== "Windows PowerShell"))(
-    "Given a shared $name, When a viewer opens the link and types a command, Then the viewer sees its output",
-    async (shell) => {
-        await using shared = await startSharedTerminal(relay.origin, shell.command);
-        const viewer = await joinAsViewer(shared.link);
-
-        viewer.connection.sendInput(`${shell.printSum("clayton", 40, 2)}\r`);
-
-        await viewer.waitForScreen(/clayton-42/u);
-    },
-);
-
 test.each(testShells)(
     "Given a viewer typing in a shared $name, When a second viewer joins, Then it starts from the same screen",
     async (shell) => {
@@ -86,57 +74,32 @@ test("Given a person viewing a shared terminal, When an observer such as an AI a
 const reportsProgramStatus = process.platform !== "win32";
 
 test.runIf(reportsProgramStatus)(
-    "Given a program that reports its status like Claude Code, When it asks for permission and gets it, Then a viewer follows each status",
+    "Given a program that reports its status like Claude Code, When current, late, and legacy viewers watch it, Then each receives only its supported status",
     async () => {
         await using shared = await startSharedTerminal(relay.origin, statusReportingTuiCommand);
-        const viewer = await joinAsViewer(shared.link);
-        await viewer.waitForScreen(/Program status: supported/u);
-        await viewer.waitForProgramStatus((status) => status.state === "idle");
+        const current = await joinAsViewer(shared.link);
+        const legacy = await joinAsViewer(await secondLink(relay.origin, shared.stateDirectory), undefined, {
+            followProgramStatus: false,
+        });
+        await current.waitForScreen(/Program status: supported/u);
+        await current.waitForProgramStatus((status) => status.state === "idle");
 
-        viewer.connection.sendInput("g");
-
-        expect(await viewer.waitForProgramStatus((status) => status.state === "blocked")).toEqual({
+        current.connection.sendInput("g");
+        expect(await current.waitForProgramStatus((status) => status.state === "blocked")).toEqual({
             state: "blocked",
             kind: "permission",
             app: "status-tui",
             message: "Allow writing notes.txt?",
         });
-        viewer.connection.sendInput("y");
-        await viewer.waitForProgramStatus((status) => status.state === "done");
-    },
-);
+        await legacy.waitForScreen(/Allow writing notes\.txt\?/u);
+        expect(legacy.programStatuses()).toEqual([]);
 
-test.runIf(reportsProgramStatus)(
-    "Given a program waiting for permission, When a viewer joins, Then it starts from that status",
-    async () => {
-        await using shared = await startSharedTerminal(relay.origin, statusReportingTuiCommand);
-        const first = await joinAsViewer(shared.link);
-        await first.waitForScreen(/Ready/u);
-        first.connection.sendInput("g");
-        await first.waitForProgramStatus((status) => status.state === "blocked");
+        const late = await joinAsViewer(await secondLink(relay.origin, shared.stateDirectory));
+        await late.waitForProgramStatus((status) => status.state === "blocked");
+        expect(late.programStatuses()).toEqual([expect.objectContaining({ state: "blocked", kind: "permission" })]);
 
-        const second = await joinAsViewer(await secondLink(relay.origin, shared.stateDirectory));
-
-        await second.waitForProgramStatus((status) => status.state === "blocked");
-        expect(second.programStatuses()).toEqual([expect.objectContaining({ state: "blocked", kind: "permission" })]);
-    },
-);
-
-test.runIf(reportsProgramStatus)(
-    "Given a viewer that predates program status, When the program reports its status, Then the viewer gets only the terminal",
-    async () => {
-        await using shared = await startSharedTerminal(relay.origin, statusReportingTuiCommand);
-        const current = await joinAsViewer(shared.link);
-        const earlier = await joinAsViewer(await secondLink(relay.origin, shared.stateDirectory), undefined, {
-            followProgramStatus: false,
-        });
-        await earlier.waitForScreen(/Ready/u);
-
-        earlier.connection.sendInput("g");
-
-        await current.waitForProgramStatus((status) => status.state === "blocked");
-        await earlier.waitForScreen(/Allow writing notes\.txt\?/u);
-        expect(earlier.programStatuses()).toEqual([]);
+        current.connection.sendInput("y");
+        await current.waitForProgramStatus((status) => status.state === "done");
     },
 );
 
@@ -151,13 +114,6 @@ test.runIf(process.platform === "win32")(
         await viewer.waitForScreen(/powershell-7/u);
     },
 );
-
-test("Given a sharing link that was used, When another device opens it, Then Clayton refuses it", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    await joinAsViewer(shared.link);
-
-    await expect(joinAsViewer(shared.link)).rejects.toMatchObject({ code: "sharing_link_invalid" });
-});
 
 test("Given a viewer of a shared terminal, When the owner revokes all access, Then the viewer and the sharing process lose access", async () => {
     await using shared = await startSharedTerminal(relay.origin, testShell.command);

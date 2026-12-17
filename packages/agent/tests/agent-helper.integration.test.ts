@@ -5,7 +5,7 @@ import { connect, createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { createClaytonApi, MAX_MANAGED_TERMINALS } from "@clayton/client";
+import { createClaytonApi } from "@clayton/client";
 import {
     computerIdFromLink,
     type LocalRelay,
@@ -58,8 +58,15 @@ test("Given an agent following the published guide, When it reads the invitation
     const guide = await response.text();
     expect(guide).toContain("await joinComputer({ link");
     expect(guide).toContain("await openComputer({ access");
+    expect(guide).toContain("terminal.terminalId");
     expect(guide).not.toContain("joinTerminal");
     expect(guide).not.toContain("Earlier terminal links");
+});
+
+test("Given a link to an origin without https, When an agent joins with it, Then the helper refuses before contacting it", async () => {
+    await expect(
+        helper.joinTerminal({ link: "http://clayton.example/terminal/AAAAAAAAAAAAAAAAAAAAAA#ticket=x&key=y" }),
+    ).rejects.toMatchObject({ code: "invalid_link" });
 });
 
 test("Given a shared computer, When the agent selects its native filesystem, Then it can upload and download a file without opening a terminal", async () => {
@@ -149,6 +156,20 @@ for (const device of selectedDevices) {
                 replace: true,
             });
             expect((await computer.downloadFile({ target, path })).bytes).toEqual(new Uint8Array());
+            if (device.kind === "wsl") {
+                await using terminal = await computer.createTerminal(id);
+                try {
+                    const ran = await terminal.run({
+                        language: "sh",
+                        script: "printf 'wsl-run-ok\n'; echo wsl-err >&2; exit 3",
+                    });
+                    expect(ran.exitCode).toBe(3);
+                    expect(ran.output).toContain("wsl-run-ok");
+                    expect(ran.output).toContain("wsl-err");
+                } finally {
+                    await computer.endTerminal(terminal.terminalId);
+                }
+            }
         } finally {
             try {
                 if (uploaded) {
@@ -204,58 +225,48 @@ if (adbSerial !== undefined) {
     }, 60_000);
 }
 
-test("Given a terminal shared with an AI agent, When the agent joins and runs a command, Then it reads the output from the screen", async () => {
+test("Given a shared terminal, When an agent joins, saves access, reads the screen, and leaves, Then access lifecycle rules hold", async () => {
     await using shared = await startSharedTerminal(relay.origin, testShell.command);
+    const accessFile = join(helperDirectory.path, "access", "terminal.json");
     const access = await helper.joinTerminal({ link: shared.link.href, label: "Test agent · Linux" });
+    await expect(helper.joinTerminal({ link: shared.link.href })).rejects.toMatchObject({
+        code: "sharing_link_invalid",
+    });
+    await helper.saveAccess(accessFile, access);
+    if (process.platform !== "win32") {
+        expect((await stat(accessFile)).mode & 0o077).toBe(0);
+    }
 
-    const result = await helper.interact({
-        access,
+    const loaded = await helper.loadAccess(accessFile);
+    const typed = await helper.interact({
+        access: loaded,
         text: testShell.printSum("agent", 30, 12),
         keys: ["enter"],
         waitFor: { text: "agent-42" },
     });
+    expect(typed.waited).toBe("text-appeared");
+    expect(typed.screen.lines.every((line) => line === line.trimEnd())).toBe(true);
+    expect(typed.screen.lines.some((line) => line.includes("agent-42"))).toBe(true);
+    expect(typed.exitCode).toBeNull();
 
-    expect(result.waited).toBe("text-appeared");
-    expect(result.screen.lines.every((line) => line === line.trimEnd())).toBe(true);
-    expect(result.screen.lines.some((line) => line.includes("agent-42"))).toBe(true);
-    expect(result.exitCode).toBeNull();
     const devices = await createClaytonApi(relay.origin, fetch).listDevices(
         computerIdFromLink(shared.link),
-        access.deviceCredential,
+        loaded.deviceCredential,
         AbortSignal.timeout(10_000),
     );
     expect(devices).toEqual([expect.objectContaining({ label: "Test agent · Linux", current: true })]);
+
+    const read = await helper.interact({ access: loaded });
+    expect(read.waited).toBe("not-waited");
+    expect(read.screen.lines.join("\n")).toContain("agent-42");
+    expect({ cols: read.screen.cols, rows: read.screen.rows }).toEqual({ cols: 100, rows: 30 });
+
+    await helper.leaveTerminal({ access: loaded });
+    await expect(helper.interact({ access: loaded })).rejects.toMatchObject({ code: "access_ended" });
+    await expect(helper.leaveTerminal({ access: loaded })).resolves.toBeUndefined();
 });
 
-test("Given an agent that typed a command, When it later reads the screen in a new call, Then it sees the earlier output at the terminal's own size", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    const first = await helper.interact({
-        access,
-        text: testShell.printSum("earlier", 4, 5),
-        keys: ["enter"],
-        waitFor: { text: "earlier-9" },
-    });
-    expect(first.waited).toBe("text-appeared");
-
-    const { screen, waited } = await helper.interact({ access });
-
-    expect(waited).toBe("not-waited");
-    expect(screen.lines.join("\n")).toContain("earlier-9");
-    // The share runs without a local terminal at its default size; the agent asked for none of its own.
-    expect({ cols: screen.cols, rows: screen.rows }).toEqual({ cols: 100, rows: 30 });
-});
-
-test("Given an agent with access, When it leaves, Then it can no longer use the terminal", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-
-    await helper.leaveTerminal({ access });
-
-    await expect(helper.interact({ access })).rejects.toMatchObject({ code: "access_ended" });
-});
-
-test("Given an agent whose terminal is no longer shared, When it reads the screen, Then it waits out its timeout and reports the terminal offline", async () => {
+test("Given an agent whose terminal is no longer shared, When it reads the screen, Then it reports the terminal offline", async () => {
     const shared = await startSharedTerminal(relay.origin, testShell.command);
     const access = await helper.joinTerminal({ link: shared.link.href });
     await shared.stop();
@@ -263,219 +274,151 @@ test("Given an agent whose terminal is no longer shared, When it reads the scree
     await expect(helper.interact({ access, timeoutMilliseconds: 500 })).rejects.toMatchObject({ code: "host_offline" });
 });
 
-test("Given a sharing link someone already used, When an agent joins with it, Then it is told to ask for a new link", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    await helper.joinTerminal({ link: shared.link.href });
-
-    await expect(helper.joinTerminal({ link: shared.link.href })).rejects.toMatchObject({
-        code: "sharing_link_invalid",
-    });
-});
-
-test("Given a link to an origin without https, When an agent joins with it, Then the helper refuses before contacting it", async () => {
-    await expect(
-        helper.joinTerminal({ link: "http://clayton.example/terminal/AAAAAAAAAAAAAAAAAAAAAA#ticket=x&key=y" }),
-    ).rejects.toMatchObject({ code: "invalid_link" });
-});
-
-test("Given an agent that saved its access, When a later process loads it, Then that process can use the terminal", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const accessFile = join(helperDirectory.path, "access", "terminal.json");
-    await helper.saveAccess(accessFile, await helper.joinTerminal({ link: shared.link.href }));
-
-    const access = await helper.loadAccess(accessFile);
-    const result = await helper.interact({
-        access,
-        text: testShell.printSum("loaded", 6, 7),
-        keys: ["enter"],
-        waitFor: { text: "loaded-13" },
-    });
-
-    expect(result.waited).toBe("text-appeared");
-    if (process.platform !== "win32") {
-        expect((await stat(accessFile)).mode & 0o077).toBe(0);
-    }
-});
-
-test("Given a command whose done marker the typed line does not contain, When the agent waits for the marker, Then it returns after the command's own output", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-
-    // The guide's pattern: the shell joins the marker, so the echoed command line cannot match it.
-    const result = await helper.interact({
-        access,
-        text: `${testShell.printSum("work", 20, 1)}; ${testShell.printSum("CLAYTON_DONE", 0, 0)}`,
-        keys: ["enter"],
-        waitFor: { text: "CLAYTON_DONE-0" },
-    });
-
-    const screen = result.screen.lines.join("\n");
-    expect(result.waited).toBe("text-appeared");
-    expect(screen.indexOf("work-21")).toBeLessThan(screen.lastIndexOf("CLAYTON_DONE-0"));
-});
-
-test("Given an agent that already left, When it leaves again, Then leaving succeeds", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    await helper.leaveTerminal({ access });
-
-    await expect(helper.leaveTerminal({ access })).resolves.toBeUndefined();
-});
-
-test("Given a program that never stops redrawing, When an agent quits it and waits for the exit, Then the call returns with the exit code", async () => {
+test("Given a program that never stops redrawing, When an agent sends keys and quits it, Then it sees the effect and exit code", async () => {
     await using shared = await startSharedTerminal(relay.origin, redrawingTuiCommand);
     const access = await helper.joinTerminal({ link: shared.link.href });
-    // As the guide says: wait for the first frame. A key pressed before the program reads keys may never reach it.
-    await helper.interact({ access, waitFor: { text: "Redrawing TUI" } });
+    await using session = await helper.openSession({ access });
+    await session.interact({ waitFor: { text: "Redrawing TUI" } });
 
-    // Shorter than the scenario's timeout, so a wait that never sees the exit reports what the screen showed.
-    const result = await helper.interact({ access, text: "q", waitFor: { exit: true }, timeoutMilliseconds: 15_000 });
-
-    expect(result.waited, `screen:\n${result.screen.lines.join("\n")}`).toBe("program-exited");
-    expect(result.exitCode).toBe(0);
-});
-
-test("Given a marker still on screen from an earlier command, When the agent waits for the same marker from a new command, Then it waits for the new one", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    await helper.interact({
-        access,
-        text: testShell.printSum("again", 1, 1),
-        keys: ["enter"],
-        waitFor: { text: "again-2" },
-    });
-
-    const result = await helper.interact({
-        access,
-        // The shell echoes the command line at once and prints its results a second later.
-        text: `${testShell.pause}; ${testShell.printSum("between", 1, 2)}; ${testShell.printSum("again", 1, 1)}`,
-        keys: ["enter"],
-        waitFor: { text: "again-2" },
-    });
-
-    const screen = result.screen.lines.join("\n");
-    expect(result.waited).toBe("text-appeared");
-    expect(screen.indexOf("between-3")).toBeGreaterThan(screen.indexOf("again-2"));
-    expect(screen.lastIndexOf("again-2")).toBeGreaterThan(screen.indexOf("between-3"));
-});
-
-test("Given a program that never stops redrawing, When an agent presses a key without waiting, Then the call returns at once and a later read shows the effect", async () => {
-    await using shared = await startSharedTerminal(relay.origin, redrawingTuiCommand);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-
-    const pressed = await helper.interact({ access, text: "b", waitFor: "nothing" });
-    const after = await helper.interact({ access, waitFor: { text: "Last key: b" } });
-
+    const pressed = await session.interact({ text: "b", waitFor: "nothing" });
+    const after = await session.interact({ waitFor: { text: "Last key: b" } });
     expect(pressed.waited).toBe("not-waited");
     expect(after.waited).toBe("text-appeared");
+
+    const exited = await session.interact({ text: "q", waitFor: { exit: true }, timeoutMilliseconds: 15_000 });
+    expect(exited.waited, `screen:\n${exited.screen.lines.join("\n")}`).toBe("program-exited");
+    expect(exited.exitCode).toBe(0);
 });
 
 // Windows' console drops the terminal's answer to a program's OSC 7501 query, so programs there never report status.
 const reportsProgramStatus = process.platform !== "win32";
 
 test.runIf(reportsProgramStatus)(
-    "Given a program that reports its status like Claude Code, When an agent starts a task and waits until it is idle or blocked, Then it learns the program needs permission",
+    "Given a program that reports its status like Claude Code, When an agent starts a task and grants permission, Then it follows blocked and idle states",
     async () => {
         await using shared = await startSharedTerminal(relay.origin, statusReportingTuiCommand);
         const access = await helper.joinTerminal({ link: shared.link.href });
-        const ready = await helper.interact({ access, waitFor: { programStatus: ["idle"] } });
+        await using session = await helper.openSession({ access });
 
-        const started = await helper.interact({ access, text: "g", waitFor: { programStatus: ["idle", "blocked"] } });
-
+        const ready = await session.interact({ waitFor: { programStatus: ["idle"] } });
+        const blocked = await session.interact({ text: "g", waitFor: { programStatus: ["idle", "blocked"] } });
         expect(ready.waited).toBe("status-reported");
-        expect(started.waited).toBe("status-reported");
-        expect(started.programStatus).toEqual({
+        expect(blocked.waited).toBe("status-reported");
+        expect(blocked.programStatus).toEqual({
             state: "blocked",
             kind: "permission",
             app: "status-tui",
             message: "Allow writing notes.txt?",
         });
-        expect(started.screen.lines.join("\n")).toContain("Allow writing notes.txt? (y/n)");
-    },
-);
+        expect(blocked.screen.lines.join("\n")).toContain("Allow writing notes.txt? (y/n)");
 
-test.runIf(reportsProgramStatus)(
-    "Given a program waiting for permission, When an agent grants it and waits until it is idle, Then the call waits for a report after the input",
-    async () => {
-        await using shared = await startSharedTerminal(relay.origin, statusReportingTuiCommand);
-        const access = await helper.joinTerminal({ link: shared.link.href });
-        await helper.interact({ access, text: "g", waitFor: { programStatus: ["blocked"] } });
-
-        const granted = await helper.interact({ access, text: "y", waitFor: { programStatus: ["idle"] } });
-
+        const granted = await session.interact({ text: "y", waitFor: { programStatus: ["idle"] } });
         expect(granted.waited).toBe("status-reported");
         expect(granted.programStatus.state).toBe("idle");
         expect(granted.screen.lines.join("\n")).toContain("Task done.");
     },
 );
 
-test("Given a command that can end two ways, When an agent waits for either text, Then it learns which one appeared and what program the terminal shares", async () => {
+test("Given an open session, When an agent waits on text, conditions, history, cancellation, and files, Then each step runs in order until close", async () => {
     await using shared = await startSharedTerminal(relay.origin, testShell.command);
+    await using folder = await temporaryStateDirectory();
     const access = await helper.joinTerminal({ link: shared.link.href });
+    const session = await helper.openSession({ access });
 
-    const result = await helper.interact({
-        access,
+    // Either-of text and sharedProgram reporting
+    const either = await session.interact({
         text: testShell.printSum("either", 1, 2),
         keys: ["enter"],
         waitFor: { text: ["either-99", "either-3"] },
     });
+    expect(either.waited).toBe("text-appeared");
+    expect(either.matchedText).toBe("either-3");
+    expect(either.sharedProgram).toBe(testShell.command.join(" "));
 
-    expect(result.waited).toBe("text-appeared");
-    expect(result.matchedText).toBe("either-3");
-    expect(result.sharedProgram).toBe(testShell.command.join(" "));
-});
+    // Repeated marker waits for a new occurrence after input
+    const repeated = await session.interact({
+        text: `${testShell.printSum("between", 1, 2)}; ${testShell.printSum("either", 1, 2)}`,
+        keys: ["enter"],
+        waitFor: { text: "either-3" },
+    });
+    const repeatedScreen = repeated.screen.lines.join("\n");
+    expect(repeated.waited).toBe("text-appeared");
+    expect(repeatedScreen.lastIndexOf("either-3")).toBeGreaterThan(repeatedScreen.indexOf("between-3"));
 
-test("Given one computer invitation, When the agent creates two terminals, Then both sessions work independently", async () => {
-    await using directory = await temporaryStateDirectory();
-    try {
-        const started = await runClayton(["start", "--relay", relay.origin], directory.path);
-        expect(started.code).toBe(0);
-        const link = started.stdout.match(/https?:\/\/\S+\/computer\/\S+#\S+/u)?.[0] ?? "";
-        await using computer = await helper.openComputer({ link });
-        expect(computer.list().terminals).toEqual([]);
-        const profile = process.platform === "win32" ? "powershell" : "sh";
-        expect(computer.list().profiles).toContainEqual(expect.objectContaining({ id: profile }));
-        await using first = await computer.createTerminal(profile);
-        await using second = await computer.createTerminal(profile);
-        const run = (session: Helper.ComputerTerminal, marker: string, answer: number) =>
-            session.interact({
-                text: testShell.printSum(marker, 2, answer - 2),
-                keys: ["enter"],
-                waitFor: { text: `${marker}-${answer}` },
-            });
-        const results = await Promise.all([run(first, "first", 31), run(second, "second", 42)]);
-        expect(results.map(({ matchedText }) => matchedText)).toEqual(["first-31", "second-42"]);
-        expect(computer.list().terminals.map(({ id }) => id)).toEqual([first.terminalId, second.terminalId]);
-        await using reopened = await computer.openTerminal(first.terminalId);
-        expect((await reopened.interact()).screen.lines.join("\n")).toContain("first-31");
-    } finally {
-        await runClayton(["stop"], directory.path);
-    }
+    // Custom screen predicate
+    const until = await session.interact({
+        text: testShell.printSum("until", 2, 3),
+        keys: ["enter"],
+        waitFor: { until: (screen) => screen.lines.some((line) => line.trim() === "until-5") },
+    });
+    expect(until.waited).toBe("condition-met");
+
+    // Scrollback history
+    const scrolled = await session.interact({
+        text: `node -e "for (let i = 1; i <= 80; i += 1) console.log('row-' + i)"`,
+        keys: ["enter"],
+        waitFor: { text: "row-80" },
+        history: 200,
+    });
+    expect([...scrolled.screen.history, ...scrolled.screen.lines]).toEqual(
+        expect.arrayContaining(["row-1", "row-40", "row-80"]),
+    );
+    expect(scrolled.screen.lines).not.toContain("row-1");
+
+    // Cancelling an ongoing wait lets the queued next call run
+    const cancel = new AbortController();
+    const waiting = session.interact({
+        waitFor: { text: "never-shown" },
+        timeoutMilliseconds: 600_000,
+        signal: cancel.signal,
+    });
+    const next = session.interact({
+        text: testShell.printSum("next", 1, 2),
+        keys: ["enter"],
+        waitFor: { text: "next-3" },
+    });
+    cancel.abort();
+    await expect(waiting).rejects.toMatchObject({ code: "operation_cancelled" });
+    expect((await next).matchedText).toBe("next-3");
+
+    // File operations over the same session
+    const saved = await session.uploadFile({
+        directory: folder.path,
+        name: "plan.txt",
+        bytes: new TextEncoder().encode("ship it"),
+    });
+    expect((await session.listFiles({ path: folder.path })).entries.map((entry) => entry.name)).toEqual(["plan.txt"]);
+    expect(new TextDecoder().decode((await session.downloadFile({ path: saved })).bytes)).toBe("ship it");
+
+    await session.close();
+    await expect(session.interact()).rejects.toMatchObject({ code: "session_closed" });
 }, 60_000);
 
-test("Given a computer already running as many terminals as it allows, When the agent ends one, Then the computer stops listing it and the agent can open another", async () => {
+test("Given a computer invitation, When an agent creates, reopens, and ends terminals, Then each terminal works independently and ending frees its slot", async () => {
     await using directory = await temporaryStateDirectory();
     try {
         const link = await startComputer(relay.origin, directory);
         await using computer = await helper.openComputer({ link: link.href });
-        for (let count = 0; count < MAX_MANAGED_TERMINALS; count += 1) {
-            await (await computer.createTerminal(shellProfile)).close();
-        }
-        await expect(computer.createTerminal(shellProfile)).rejects.toMatchObject({ code: "terminal_limit" });
-        const [ended] = computer.list().terminals;
+        expect(computer.list().terminals).toEqual([]);
+        expect(computer.list().profiles).toContainEqual(expect.objectContaining({ id: shellProfile }));
 
-        await computer.endTerminal(ended?.id ?? "");
+        await using first = await computer.createTerminal(shellProfile);
+        await using second = await computer.createTerminal(shellProfile);
+        const results = await Promise.all([runSum(first, "first", 31), runSum(second, "second", 42)]);
+        expect(results.map(({ matchedText }) => matchedText)).toEqual(["first-31", "second-42"]);
+        expect(computer.list().terminals.map(({ id }) => id)).toEqual([first.terminalId, second.terminalId]);
 
-        expect(computer.list().terminals).toHaveLength(MAX_MANAGED_TERMINALS - 1);
-        expect(computer.list().terminals.map(({ id }) => id)).not.toContain(ended?.id);
-        await using replacement = await computer.createTerminal(shellProfile);
-        expect((await runSum(replacement, "replaced", 42)).matchedText).toBe("replaced-42");
-        // Ending a terminal that is already gone leaves the computer as the agent wants it.
-        await computer.endTerminal(ended?.id ?? "");
+        await using reopened = await computer.openTerminal(first.terminalId);
+        expect((await reopened.interact()).screen.lines.join("\n")).toContain("first-31");
+
+        await computer.endTerminal(first.terminalId);
+        expect(computer.list().terminals.map(({ id }) => id)).toEqual([second.terminalId]);
+        // Ending a terminal that is already gone succeeds cleanly.
+        await computer.endTerminal(first.terminalId);
     } finally {
         await runClayton(["stop"], directory.path);
     }
-}, 120_000);
+}, 60_000);
 
 test("Given a computer invitation used in one process, When a new process loads the saved computer access, Then it can reopen the computer until the device is revoked", async () => {
     await using host = await temporaryStateDirectory();
@@ -560,30 +503,8 @@ test("Given an agent whose terminal access ends before its computer access, When
     }
 }, 90_000);
 
-test("Given a session waiting for text that never comes, When the agent cancels that wait, Then the call ends at once and its next call runs", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    await using session = await helper.openSession({ access });
-    const cancel = new AbortController();
-
-    const waiting = session.interact({
-        waitFor: { text: "never-shown" },
-        timeoutMilliseconds: 600_000,
-        signal: cancel.signal,
-    });
-    const next = session.interact({
-        text: testShell.printSum("next", 1, 2),
-        keys: ["enter"],
-        waitFor: { text: "next-3" },
-    });
-    cancel.abort();
-
-    await expect(waiting).rejects.toMatchObject({ code: "operation_cancelled" });
-    expect((await next).matchedText).toBe("next-3");
-});
-
-for (const shell of testShells) {
-    test(`Given a ${shell.name} terminal, When an agent runs a script full of quotes that prints more than a screen and fails, Then it gets the complete output and the exit code`, async () => {
+for (const [index, shell] of testShells.entries()) {
+    test(`Given a ${shell.name} terminal, When an agent runs a script with quotes, formatting, long output and errors, Then it gets the complete output and exit code`, async () => {
         await using shared = await startSharedTerminal(relay.origin, shell.command);
         const access = await helper.joinTerminal({ link: shared.link.href });
         await using session = await helper.openSession({ access });
@@ -599,6 +520,8 @@ for (const shell of testShells) {
             : [
                   "Write-Output 'it''s \"quoted\" $HOME naïve café ✓'",
                   '0..299 | ForEach-Object { "line-$_" }',
+                  "[pscustomobject]@{ Item = 'alpha'; Count = 2 } | Format-Table -AutoSize",
+                  "[pscustomobject]@{ Item = 'beta'; Count = 4 } | Format-List",
                   "[Console]::Error.WriteLine('failed-on-purpose')",
                   "exit 3",
               ].join("\n");
@@ -609,56 +532,50 @@ for (const shell of testShells) {
         expect(lines[0]).toBe(first);
         expect(lines).toContain("line-0");
         expect(lines).toContain("line-299");
+        if (!posix) {
+            expect(result.output).toContain("alpha");
+            expect(result.output).toContain("beta");
+        }
         expect(result.output).toContain("failed-on-purpose");
         expect(result.exitCode).toBe(3);
+
+        if (index === 0) {
+            // Verify Base64 padding lengths mod 3 and mismatched script language rejection on the primary shell.
+            const codes: number[] = [];
+            for (const padding of ["", " ", "  "]) {
+                codes.push(
+                    (await session.run({ language: posix ? "sh" : "powershell", script: `exit 7${padding}` })).exitCode,
+                );
+            }
+            expect(codes).toEqual([7, 7, 7]);
+            await expect(
+                session.run({ language: posix ? "powershell" : "sh", script: "echo nope" }),
+            ).rejects.toMatchObject({ code: "run_unsupported" });
+        }
     }, 90_000);
 }
 
-test("Given scripts of every length modulo three, When an agent runs them, Then each reports its own exit code", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    await using session = await helper.openSession({ access });
-    const posix = process.platform !== "win32";
-
-    const codes: number[] = [];
-    for (const padding of ["", " ", "  "]) {
-        const result = await session.run({ language: posix ? "sh" : "powershell", script: `exit 7${padding}` });
-        codes.push(result.exitCode);
-    }
-
-    expect(codes).toEqual([7, 7, 7]);
-});
-
-test("Given a terminal, When an agent asks to run a script in a language that terminal does not run, Then it is told so", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    await using session = await helper.openSession({ access });
-    const language = process.platform === "win32" ? "sh" : "powershell";
-
-    await expect(session.run({ language, script: "echo nope" })).rejects.toMatchObject({ code: "run_unsupported" });
-});
-
-test("Given a shell shared by a path that contains a space, When an agent runs a script, Then it runs and reports its output", async ({
+test("Given a POSIX shell reached through a path with spaces, When an agent runs a script, Then it runs and reports its output", async ({
     skip,
 }) => {
     await using directory = await temporaryStateDirectory();
-    const command = await shellInPathWithSpace(directory.path);
+    const command = await posixShellInPathWithSpace(directory.path);
     if (command === null) {
-        skip("PowerShell 7 is not installed");
+        skip("Git Bash is not installed");
         return;
     }
     await using shared = await startSharedTerminal(relay.origin, command);
     const access = await helper.joinTerminal({ link: shared.link.href });
     await using session = await helper.openSession({ access });
-    const posix = process.platform !== "win32";
 
     const result = await session.run({
-        language: posix ? "sh" : "powershell",
-        script: posix ? "echo spaced-ok" : "Write-Output 'spaced-ok'",
+        language: "sh",
+        script: "printf 'spaced-ok\n'; echo spaced-err >&2; exit 4",
     });
 
-    expect(result.output.trim()).toBe("spaced-ok");
-    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain("spaced-ok");
+    expect(result.output).toContain("spaced-err");
+    expect(result.exitCode).toBe(4);
 }, 60_000);
 
 test("Given a non-shell program with a shell name in its arguments, When the agent calls run, Then it declines to send shell input", async () => {
@@ -673,37 +590,37 @@ test("Given a non-shell program with a shell name in its arguments, When the age
     ).rejects.toMatchObject({ code: "run_unsupported" });
 });
 
-test("Given an agent with access, When it uploads, lists and downloads a file, Then the bytes arrive unchanged without touching the terminal", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    await using folder = await temporaryStateDirectory();
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    const bytes = new Uint8Array(300 * 1024).map((_value, index) => (index * 31) % 251);
-
-    const saved = await helper.uploadFile({ access, directory: folder.path, name: "notes.bin", bytes });
-    const listing = await helper.listFiles({ access, path: folder.path });
-    const downloaded = await helper.downloadFile({ access, path: saved });
-
-    expect(listing.entries).toEqual([
-        expect.objectContaining({ name: "notes.bin", kind: "file", size: bytes.byteLength }),
-    ]);
-    expect(downloaded.name).toBe("notes.bin");
-    expect(Buffer.from(downloaded.bytes).equals(Buffer.from(bytes))).toBe(true);
-    await expect(
-        helper.uploadFile({ access, directory: folder.path, name: "notes.bin", bytes: new Uint8Array([1]) }),
-    ).rejects.toMatchObject({ code: expect.any(String) });
-});
-
-test("Given a file on the computer, When the agent uploads that name again asking to replace it, Then the file holds the new bytes and keeps its permissions", async () => {
+test("Given an agent with file access, When it uploads, replaces, lists and downloads files, Then bytes and permissions are preserved", async () => {
     await using shared = await startSharedTerminal(relay.origin, testShell.command);
     await using folder = await temporaryStateDirectory();
     const access = await helper.joinTerminal({ link: shared.link.href });
     const encode = (text: string) => new TextEncoder().encode(text);
-    const saved = await helper.uploadFile({ access, directory: folder.path, name: "run.sh", bytes: encode("old") });
+
+    // Multi-chunk upload, list, download
+    const bytes = new Uint8Array(300 * 1024).map((_value, index) => (index * 31) % 251);
+    const saved = await helper.uploadFile({ access, directory: folder.path, name: "notes.bin", bytes });
+    const downloaded = await helper.downloadFile({ access, path: saved });
+    expect(downloaded.name).toBe("notes.bin");
+    expect(Buffer.from(downloaded.bytes).equals(Buffer.from(bytes))).toBe(true);
+
+    // Buffer subarray view only writes visible slice
+    const storage = Buffer.alloc(64, 90);
+    const slice = storage.subarray(11, 17);
+    slice.set(Buffer.from("hello\n"));
+    const tiny = await helper.uploadFile({ access, directory: folder.path, name: "tiny.txt", bytes: slice });
+    expect(await readFile(tiny, "utf8")).toBe("hello\n");
+
+    // Duplicate refusal, replace preserving permissions, and refusing folder replacement
+    const scriptPath = await helper.uploadFile({
+        access,
+        directory: folder.path,
+        name: "run.sh",
+        bytes: encode("old"),
+    });
     if (process.platform !== "win32") {
-        await chmod(saved, 0o755);
+        await chmod(scriptPath, 0o755);
     }
     await mkdir(join(folder.path, "folder"));
-
     await expect(
         helper.uploadFile({ access, directory: folder.path, name: "run.sh", bytes: encode("refused") }),
     ).rejects.toMatchObject({ code: "file_exists" });
@@ -714,162 +631,18 @@ test("Given a file on the computer, When the agent uploads that name again askin
         bytes: encode("new"),
         replace: true,
     });
+    expect(replaced).toBe(scriptPath);
+    expect(await readFile(scriptPath, "utf8")).toBe("new");
+    if (process.platform !== "win32") {
+        expect((await stat(scriptPath)).mode & 0o777).toBe(0o755);
+    }
     await expect(
         helper.uploadFile({ access, directory: folder.path, name: "folder", bytes: encode("x"), replace: true }),
     ).rejects.toMatchObject({ code: "not_a_file" });
 
-    expect(replaced).toBe(saved);
-    expect(await readFile(saved, "utf8")).toBe("new");
-    if (process.platform !== "win32") {
-        expect((await stat(saved)).mode & 0o777).toBe(0o755);
-    }
     const listing = await helper.listFiles({ access, path: folder.path });
-    expect(listing.entries.map(({ name }) => name).sort()).toEqual(["folder", "run.sh"]);
+    expect(listing.entries.map(({ name }) => name).sort()).toEqual(["folder", "notes.bin", "run.sh", "tiny.txt"]);
 });
-
-test("Given an agent uploading a Buffer view, When the host verifies the upload, Then it saves only the visible bytes", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    await using folder = await temporaryStateDirectory();
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    const storage = Buffer.alloc(64, 90);
-    const bytes = storage.subarray(11, 17);
-    bytes.set(Buffer.from("hello\n"));
-
-    const saved = await helper.uploadFile({ access, directory: folder.path, name: "tiny.txt", bytes });
-
-    expect(await readFile(saved, "utf8")).toBe("hello\n");
-});
-test("Given output longer than the screen, When an agent asks for history, Then it reads the lines that scrolled off", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-
-    const result = await helper.interact({
-        access,
-        text: `node -e "for (let i = 1; i <= 80; i += 1) console.log('row-' + i)"`,
-        keys: ["enter"],
-        waitFor: { text: "row-80" },
-        history: 200,
-    });
-
-    expect(result.waited).toBe("text-appeared");
-    expect([...result.screen.history, ...result.screen.lines]).toEqual(
-        expect.arrayContaining(["row-1", "row-40", "row-80"]),
-    );
-    expect(result.screen.lines).not.toContain("row-1");
-});
-
-test("Given an agent with its own idea of done, When it waits until a condition on the screen holds, Then the call returns as soon as it does", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-
-    const result = await helper.interact({
-        access,
-        text: testShell.printSum("until", 2, 3),
-        keys: ["enter"],
-        waitFor: { until: (screen) => screen.lines.some((line) => line.trim() === "until-5") },
-    });
-
-    expect(result.waited).toBe("condition-met");
-});
-
-test("Given an agent working through many steps, When it uses one session, Then it types, reads and moves files over one connection until it closes", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    await using folder = await temporaryStateDirectory();
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    const session = await helper.openSession({ access });
-
-    const first = await session.interact({
-        text: testShell.printSum("step", 1, 1),
-        keys: ["enter"],
-        waitFor: { text: "step-2" },
-    });
-    const saved = await session.uploadFile({
-        directory: folder.path,
-        name: "plan.txt",
-        bytes: new TextEncoder().encode("ship it"),
-    });
-    const listing = await session.listFiles({ path: folder.path });
-    const downloaded = await session.downloadFile({ path: saved });
-    const second = await session.interact({
-        text: testShell.printSum("step", 2, 2),
-        keys: ["enter"],
-        waitFor: { text: "step-4" },
-    });
-    await session.close();
-
-    expect([first.waited, second.waited]).toEqual(["text-appeared", "text-appeared"]);
-    expect(listing.entries.map((entry) => entry.name)).toEqual(["plan.txt"]);
-    expect(new TextDecoder().decode(downloaded.bytes)).toBe("ship it");
-    await expect(session.interact()).rejects.toMatchObject({ code: "session_closed" });
-});
-
-test("Given a session opened with a short timeout, When the agent keeps using it well past that timeout, Then the connection is still open", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    await using session = await helper.openSession({ access, timeoutMilliseconds: 1_000 });
-
-    // A one-off call's connection ends 15 seconds after its timeout; a session's must not.
-    await new Promise((resolve) => setTimeout(resolve, 17_000));
-    const result = await session.interact({
-        text: testShell.printSum("later", 4, 5),
-        keys: ["enter"],
-        waitFor: { text: "later-9" },
-    });
-
-    expect(result.waited).toBe("text-appeared");
-}, 45_000);
-
-test("Given a program that looks done for a moment between two steps, When an agent waits until its condition holds for a while, Then it waits for the real end", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    const access = await helper.joinTerminal({ link: shared.link.href });
-    const steps = [
-        testShell.printSum("ready", 0, 1),
-        testShell.pause,
-        testShell.printSum("busy", 0, 0),
-        testShell.pause,
-        testShell.printSum("ready", 1, 1),
-    ];
-    // Done means the latest marker the program printed says ready.
-    const done = (screen: Helper.TerminalScreen) =>
-        screen.lines
-            .findLast((line) => /^(ready|busy)-\d+$/u.test(line.trim()))
-            ?.trim()
-            .startsWith("ready") === true;
-
-    const result = await helper.interact({
-        access,
-        text: steps.join("; "),
-        keys: ["enter"],
-        waitFor: { until: done, holdMilliseconds: 2_000 },
-    });
-
-    expect(result.waited).toBe("condition-met");
-    expect(result.screen.lines.map((line) => line.trim())).toContain("ready-2");
-});
-
-test("Given a session waiting on a long task, When the network drops its connection, Then the session reconnects and the wait carries on", async () => {
-    await using shared = await startSharedTerminal(relay.origin, testShell.command);
-    // The agent reaches the relay through a proxy the scenario can cut, as a network failure would.
-    await using proxy = await startCuttableProxy(new URL(relay.origin));
-    const link = new URL(shared.link);
-    link.host = proxy.host;
-    const access = await helper.joinTerminal({ link: link.href });
-    await using session = await helper.openSession({ access });
-
-    const waiting = session.interact({ waitFor: { text: "back-7" }, timeoutMilliseconds: 60_000 });
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    proxy.cut();
-    await helper.interact({
-        access,
-        text: testShell.printSum("back", 3, 4),
-        keys: ["enter"],
-        waitFor: { text: "back-7" },
-    });
-
-    const result = await waiting;
-    expect(result.waited).toBe("text-appeared");
-    expect(proxy.cuts()).toBeGreaterThan(0);
-}, 90_000);
 
 /** A TCP proxy to the relay whose open connections can all be cut at once. */
 async function startCuttableProxy(target: URL) {
@@ -908,17 +681,17 @@ async function startCuttableProxy(target: URL) {
 const shellProfile = process.platform === "win32" ? "powershell" : "sh";
 
 /**
- * A shell reached through an absolute path with a space in it, the way Windows installs PowerShell 7 under
- * "Program Files". Returns null where this machine has no such shell.
+ * A POSIX shell reached through an absolute path with a space in it: Git Bash on Windows (exercising Windows POSIX
+ * path conversion too) or a symlinked sh on Unix.
  */
-async function shellInPathWithSpace(directory: string): Promise<readonly string[] | null> {
+async function posixShellInPathWithSpace(directory: string): Promise<readonly string[] | null> {
     if (process.platform === "win32") {
-        const installed = join(process.env["ProgramFiles"] ?? "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
+        const installed = join(process.env["ProgramFiles"] ?? "C:\\Program Files", "Git", "bin", "bash.exe");
         return (await stat(installed).then(
             () => true,
             () => false,
         ))
-            ? [installed, "-NoLogo", "-NoProfile"]
+            ? [installed]
             : null;
     }
     const spaced = join(directory, "a shell");

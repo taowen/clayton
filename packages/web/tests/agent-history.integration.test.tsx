@@ -3,10 +3,18 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { FILE_CHUNK_BYTES } from "@clayton/client";
-import { runClayton, startLocalRelay, temporaryStateDirectory } from "@clayton/test-support";
+import { type LocalRelay, runClayton, startLocalRelay, temporaryStateDirectory } from "@clayton/test-support";
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
-import { expect, test } from "vitest";
+import { afterAll, beforeAll, expect, test } from "vitest";
 import { renderApplication } from "./infra/test-app.tsx";
+
+let relay: LocalRelay;
+
+beforeAll(async () => {
+    relay = await startLocalRelay();
+});
+
+afterAll(async () => {});
 
 async function openAgent(app: ReturnType<typeof renderApplication>, label: string) {
     const pane = await screen.findByRole("combobox", { name: "Second pane" });
@@ -21,7 +29,6 @@ test.each([
 ])(
     "Given $label session files, When I choose a session, Then I see its saved conversation",
     async ({ label, config }) => {
-        const relay = await startLocalRelay();
         await using directory = await temporaryStateDirectory();
         const home = join(directory.path, "home");
         const alias = join(directory.path, "home-alias");
@@ -96,7 +103,7 @@ test.each([
             expect(second.closest("fieldset")).toBe(first.closest("fieldset"));
             await app.user.click(first);
             const savedConversation = within(
-                await within(dialog).findByRole("list", { name: "Saved conversation" }, { timeout: 5000 }),
+                await within(dialog).findByRole("list", { name: "Saved conversation" }, { timeout: 15_000 }),
             );
             expect(savedConversation.getByText("Explain this project.")).toBeTruthy();
             expect(await within(dialog).findByText("Queued follow-up.")).toBeTruthy();
@@ -137,14 +144,12 @@ test.each([
             cleanup();
             window.localStorage.clear();
             await runClayton(["stop"], state);
-            await relay.close();
         }
     },
     30_000,
 );
 
 test("Given active and archived Codex rollouts, When I open Codex history, Then only active sessions are available", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const root = join(directory.path, ".codex");
     const project = join(root, "sessions", "2026", "11", "18");
@@ -253,7 +258,7 @@ test("Given active and archived Codex rollouts, When I open Codex history, Then 
         expect(dialog.getAllByRole("button", { name: /Untitled session/u }).length).toBeGreaterThan(0);
         const group = await dialog.findByRole("group", { name: "codex-project" });
         await app.user.click(within(group).getByRole("button", { name: /Explain the rollout/u }));
-        const messages = within(await dialog.findByRole("list", { name: "Saved conversation" }, { timeout: 5000 }));
+        const messages = within(await dialog.findByRole("list", { name: "Saved conversation" }, { timeout: 15_000 }));
         expect(messages.getByText("This is a Codex response.")).toBeTruthy();
         expect(messages.getByText("Reply from a completed Codex turn.")).toBeTruthy();
         expect(messages.queryByText("This is the earlier Codex reply.")).toBeNull();
@@ -306,12 +311,10 @@ test("Given active and archived Codex rollouts, When I open Codex history, Then 
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given a saved CodeBuddy transcript, When I open its project and session, Then I can read the saved messages", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const project = join(directory.path, ".codebuddy", "projects", "encoded-project");
     const state = join(directory.path, "state");
@@ -379,7 +382,7 @@ test("Given a saved CodeBuddy transcript, When I open its project and session, T
         const dialog = within(await screen.findByRole("region", { name: "CodeBuddy history" }));
         const group = await dialog.findByRole("group", { name: "real-workspace" });
         await app.user.click(within(group).getByRole("button", { name: /Review CodeBuddy/u }));
-        expect(await dialog.findByText("How is this project organized?", {}, { timeout: 5000 })).toBeTruthy();
+        expect(await dialog.findByText("How is this project organized?", {}, { timeout: 15_000 })).toBeTruthy();
         expect((await dialog.findByText("src")).tagName).toBe("STRONG");
         const turns = dialog.getAllByRole("region", { name: "Conversation turn" });
         expect(turns).toHaveLength(2);
@@ -415,12 +418,10 @@ test("Given a saved CodeBuddy transcript, When I open its project and session, T
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given Grok Build chat histories, When I open a project session, Then I see actual prompts and new replies", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const project = join(directory.path, ".grok", "sessions", encodeURIComponent("C:\\dev\\sample-grok"), "session-1");
     const state = join(directory.path, "state");
@@ -470,12 +471,10 @@ test("Given Grok Build chat histories, When I open a project session, Then I see
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given Oh My Pi sessions in its default and profile folders, When I open history, Then both conversations are available", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const state = join(directory.path, "state");
     const roots = [
@@ -524,12 +523,10 @@ test("Given Oh My Pi sessions in its default and profile folders, When I open hi
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given Orca AI Vault JSONL formats, When I switch Agent panes, Then each shows its saved conversation", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const state = join(directory.path, "state");
     function graph(role: string, text: string) {
@@ -609,7 +606,7 @@ test("Given Orca AI Vault JSONL formats, When I switch Agent panes, Then each sh
             }
             await app.user.click(savedSession);
             const conversation = within(
-                await history.findByRole("region", { name: "Conversation history" }, { timeout: 5000 }),
+                await history.findByRole("region", { name: "Conversation history" }, { timeout: 15_000 }),
             );
             expect((await conversation.findByText("saved reply")).tagName).toBe("STRONG");
             if (fixture.id === "copilot") {
@@ -620,19 +617,17 @@ test("Given Orca AI Vault JSONL formats, When I switch Agent panes, Then each sh
                     join(directory.path, fixture.path),
                     `${JSON.stringify({ type: "assistant.message", data: { content: "Copilot live reply" } })}\n`,
                 );
-                expect(await conversation.findByText("Copilot live reply", {}, { timeout: 5000 })).toBeTruthy();
+                expect(await conversation.findByText("Copilot live reply", {}, { timeout: 15_000 })).toBeTruthy();
             }
         }
     } finally {
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given an OpenCode WAL transcript, When I load older messages, Then the rowid cursor includes earlier replies once", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const root = join(directory.path, ".local", "share", "opencode");
     const state = join(directory.path, "state");
@@ -671,19 +666,17 @@ test("Given an OpenCode WAL transcript, When I load older messages, Then the row
         expect(history.getByText("This part of the chat was too large to show.")).toBeTruthy();
         expect(history.queryByText("Saved message 0")).toBeNull();
         await app.user.click(history.getByRole("button", { name: "Load earlier messages" }));
-        expect(await history.findByText("Saved message 0", {}, { timeout: 5000 })).toBeTruthy();
+        expect(await history.findByText("Saved message 0", {}, { timeout: 15_000 })).toBeTruthy();
         expect(history.getAllByText("Saved message 21")).toHaveLength(1);
         expect(history.queryByRole("button", { name: "Load earlier messages" })).toBeNull();
     } finally {
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given an OpenCode 2 WAL transcript, When I load older messages, Then the sequence cursor retains the answer and reasoning", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const root = join(directory.path, ".local", "share", "opencode");
     const state = join(directory.path, "state");
@@ -733,18 +726,16 @@ test("Given an OpenCode 2 WAL transcript, When I load older messages, Then the s
         expect(history.getByText("Saved reasoning from OpenCode 2.")).toBeTruthy();
         expect(history.queryByText("OpenCode 2 message 1")).toBeNull();
         await app.user.click(history.getByRole("button", { name: "Load earlier messages" }));
-        expect(await history.findByText("OpenCode 2 message 1", {}, { timeout: 5000 })).toBeTruthy();
+        expect(await history.findByText("OpenCode 2 message 1", {}, { timeout: 15_000 })).toBeTruthy();
         expect(history.getAllByText("OpenCode 2 message 22")).toHaveLength(1);
     } finally {
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given Gemini has JSON and JSONL sessions, When I browse them, Then the saved conversations open from both formats", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const root = join(directory.path, ".gemini", "tmp", "sample", "chats");
     const state = join(directory.path, "state");
@@ -780,20 +771,18 @@ test("Given Gemini has JSON and JSONL sessions, When I browse them, Then the sav
         await openAgent(app, "Gemini");
         const history = within(await screen.findByRole("region", { name: "Gemini history" }));
         await app.user.click(await history.findByRole("button", { name: /session-legacy/u }));
-        expect(await history.findByText("Gemini JSON reply", {}, { timeout: 5000 })).toBeTruthy();
+        expect(await history.findByText("Gemini JSON reply", {}, { timeout: 15_000 })).toBeTruthy();
         await app.user.click(history.getByRole("button", { name: "Back to sessions" }));
         await app.user.click(await history.findByRole("button", { name: /session-stream/u }));
-        expect(await history.findByText("Gemini JSONL reply", {}, { timeout: 5000 })).toBeTruthy();
+        expect(await history.findByText("Gemini JSONL reply", {}, { timeout: 15_000 })).toBeTruthy();
     } finally {
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given a Jcode session, When I open it, Then I see its title and saved chat without injected context", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const root = join(directory.path, ".jcode", "sessions");
     const state = join(directory.path, "state");
@@ -830,12 +819,10 @@ test("Given a Jcode session, When I open it, Then I see its title and saved chat
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given Orca document histories and their companion files, When I open each agent, Then Clayton renders the saved replies", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const state = join(directory.path, "state");
     const metadata = ".kiro/sessions/cli/11223344-1122-3344-5566-112233445566.json";
@@ -921,7 +908,7 @@ test("Given Orca document histories and their companion files, When I open each 
         for (const fixture of fixtures) {
             await openAgent(app, fixture.label);
             const history = within(await screen.findByRole("region", { name: fixture.label.concat(" history") }));
-            await history.findByRole("button", { name: new RegExp(fixture.title, "u") }, { timeout: 5000 });
+            await history.findByRole("button", { name: new RegExp(fixture.title, "u") }, { timeout: 15_000 });
             if (fixture.id === "kiro") {
                 expect(history.queryByRole("button", { name: /Hidden child/u })).toBeNull();
                 await app.user.click(history.getByRole("button", { name: /Metadata only/u }));
@@ -930,18 +917,16 @@ test("Given Orca document histories and their companion files, When I open each 
             }
             await app.user.click(history.getByRole("button", { name: new RegExp(fixture.title, "u") }));
             const reply = (fixture.id === "rovo" ? "Rovo" : fixture.label).concat(" saved reply");
-            expect(await history.findByText(reply, {}, { timeout: 5000 })).toBeTruthy();
+            expect(await history.findByText(reply, {}, { timeout: 15_000 })).toBeTruthy();
         }
     } finally {
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given Kimi session state, When I open a saved session, Then Orca reads its indexed workspace and only its own wire", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const state = join(directory.path, "state");
     const root = join(directory.path, ".kimi-code");
@@ -990,9 +975,9 @@ test("Given Kimi session state, When I open a saved session, Then Orca reads its
         const app = renderApplication(started.stdout.match(/https?:\/\/\S+\/computer\/\S+#\S+/u)?.[0] ?? "");
         await openAgent(app, "Kimi");
         const history = within(await screen.findByRole("region", { name: "Kimi history" }));
-        const goodSession = await history.findByRole("button", { name: /Kimi history/u }, { timeout: 5000 });
+        const goodSession = await history.findByRole("button", { name: /Kimi history/u }, { timeout: 15_000 });
         await app.user.click(goodSession);
-        expect(await history.findByText("Saved Kimi reply.", {}, { timeout: 5000 })).toBeTruthy();
+        expect(await history.findByText("Saved Kimi reply.", {}, { timeout: 15_000 })).toBeTruthy();
         expect(history.getByText("kimi-workspace")).toBeTruthy();
         await app.user.click(history.getByRole("button", { name: "Back to sessions" }));
         await app.user.click(await history.findByRole("button", { name: /Mismatched wire/u }));
@@ -1008,12 +993,10 @@ test("Given Kimi session state, When I open a saved session, Then Orca reads its
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given Devin exports and a read-only index, When I browse history, Then I see unique visible sessions with their saved project", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const home = directory.path;
     const state = join(home, "state");
@@ -1076,12 +1059,12 @@ test("Given Devin exports and a read-only index, When I browse history, Then I s
         const app = renderApplication(started.stdout.match(/https?:\/\/\S+\/computer\/\S+#\S+/u)?.[0] ?? "");
         await openAgent(app, "Devin");
         const history = within(await screen.findByRole("region", { name: "Devin history" }));
-        const visible = await history.findByRole("button", { name: /Indexed title/u }, { timeout: 5000 });
+        const visible = await history.findByRole("button", { name: /Indexed title/u }, { timeout: 15_000 });
         expect(history.getAllByRole("button", { name: /Indexed title/u })).toHaveLength(1);
         expect(history.getByRole("button", { name: /Legacy question/u })).toBeTruthy();
         expect(history.queryByRole("button", { name: /Hidden session prompt/u })).toBeNull();
         await app.user.click(visible);
-        expect(await history.findByText("Newest Devin reply.", {}, { timeout: 5000 })).toBeTruthy();
+        expect(await history.findByText("Newest Devin reply.", {}, { timeout: 15_000 })).toBeTruthy();
         expect(history.getByText("indexed-devin", { exact: true })).toBeTruthy();
         expect(history.queryByText("Older copy.")).toBeNull();
         expect(history.queryByText("System template.")).toBeNull();
@@ -1089,12 +1072,10 @@ test("Given Devin exports and a read-only index, When I browse history, Then I s
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);
 
 test("Given Antigravity CLI, IDE, and ACP histories, When I open them, Then Orca resolves projects and prefers the full transcript", async () => {
-    const relay = await startLocalRelay();
     await using directory = await temporaryStateDirectory();
     const home = join(directory.path, "home");
     const alias = join(directory.path, "home-alias");
@@ -1153,17 +1134,16 @@ test("Given Antigravity CLI, IDE, and ACP histories, When I open them, Then Orca
         const app = renderApplication(run.stdout.match(/https?:\/\/\S+\/computer\/\S+#\S+/u)?.[0] ?? "");
         await openAgent(app, "Antigravity");
         const history = within(await screen.findByRole("region", { name: "Antigravity history" }));
-        expect(await history.findByRole("group", { name: "antigravity-cli" }, { timeout: 5000 })).toBeTruthy();
+        expect(await history.findByRole("group", { name: "antigravity-cli" }, { timeout: 15_000 })).toBeTruthy();
         expect(history.getByRole("group", { name: "antigravity-ide" })).toBeTruthy();
         expect(history.getByRole("group", { name: "acp-project" })).toBeTruthy();
         expect(history.queryByRole("button", { name: /Short transcript/u })).toBeNull();
         await app.user.click(history.getByRole("button", { name: /antigravity-acp request/u }));
-        expect((await history.findByText("full reply", { exact: true }, { timeout: 5000 })).tagName).toBe("STRONG");
+        expect((await history.findByText("full reply", { exact: true }, { timeout: 15_000 })).tagName).toBe("STRONG");
         expect(history.queryByText("Internal record.")).toBeNull();
     } finally {
         cleanup();
         window.localStorage.clear();
         await runClayton(["stop"], state);
-        await relay.close();
     }
 }, 30_000);

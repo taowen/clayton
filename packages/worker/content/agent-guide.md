@@ -56,12 +56,12 @@ if (first) {
 const profile = profiles[0];
 if (profile) {
     await using terminal = await computer.createTerminal(profile.id);
-    // Use terminal.interact(), terminal.listFiles(), terminal.uploadFile(), or terminal.downloadFile().
+    // Use terminal.interact(), terminal.run(), or files; end via computer.endTerminal(terminal.terminalId).
 }
 ```
 
 Keep the computer connection open while working. Closing a view leaves its program running. A computer holds 16
-terminals: end yours with `await computer.endTerminal(id)`.
+terminals: end yours with `await computer.endTerminal(terminal.terminalId)`.
 `openComputer` reconnects after drops and renews views while the device has access. Use `access.accessExpiresAt` to check when access
 ends. Ask for a new invitation if you have no usable saved access, or if the relay reports that access expired or
 was revoked. Check `computer.list()` before retrying `createTerminal`.
@@ -164,7 +164,7 @@ the computer has ended, calls fail with `access_ended`.
 
 `terminal.run()` runs a script in a child of the terminal's shell, encoded so it needs no quoting, and returns
 `{ exitCode, output }` with all output and errors. Use `language: "powershell"` in PowerShell and Command Prompt
-terminals, `"sh"` in sh, bash and zsh. A long script fails with `script_too_long`: upload it and run the file.
+terminals, `"sh"` in sh, bash, zsh and WSL. A long script fails with `script_too_long`: upload it and run the file.
 An `ADB · …` profile is a phone shell, not for `run()`: type with `interact`, then fetch files, such as `screencap -p`
 or `uiautomator dump` output, via its `android` file target.
 
